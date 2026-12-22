@@ -98,23 +98,25 @@ class JarvisChatHistory:
     SECRET_PATTERNS = (
         (
             re.compile(
-            r"(?i)\b([A-Z0-9_.-]*(?:API[_ -]?(?:KEY|TOKEN|SECRET)|ACCESS[_ -]?(?:KEY|TOKEN)|"
-            r"SESSION[_ -]?TOKEN|TOKEN|SECRET|PASSWORD|PASSWD|AUTHORIZATION|"
-            r"PRIVATE[_ -]?KEY|CLIENT[_ -]?SECRET)[A-Z0-9_.-]*)"
-            r"[\"']?\s*(?:[:=]|\bis\b)\s*(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|"
-            r"\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+                r"(?i)\b([A-Z0-9_.-]*(?:API[_ -]?(?:KEY|TOKEN|SECRET)|ACCESS[_ -]?(?:KEY|TOKEN)|"
+                r"SESSION[_ -]?TOKEN|TOKEN|SECRET|PASSWORD|PASSWD|AUTHORIZATION|"
+                r"PRIVATE[_ -]?KEY|CLIENT[_ -]?SECRET)[A-Z0-9_.-]*)"
+                r"[\"']?\s*[:=]\s*(?:Bearer\s+[A-Za-z0-9._~+/-]{12,}=*|"
+                r"\"[A-Za-z0-9._~+/-]{12,}={0,2}\"|'[A-Za-z0-9._~+/-]{12,}={0,2}'|"
+                r"[A-Za-z0-9._~+/-]{12,}={0,2})(?=$|[\s,;&?.!])"
             ),
             r"\1=[REDACTED]",
         ),
         (
-            re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/-]+=*"),
+            re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/-]{8,}=*"),
             r"\1 [REDACTED]",
         ),
         (
             re.compile(
-            r"(?i)\b(?:gsk_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|"
-            r"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-            r"xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[A-Z0-9]{16})\b"
+                r"(?i)\b(?:gsk_[A-Za-z0-9_-]{12,}|sk-or-[A-Za-z0-9_-]{12,}|"
+                r"sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|"
+                r"github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|"
+                r"AKIA[A-Z0-9]{16})\b"
             ),
             "[REDACTED]",
         ),
@@ -132,8 +134,8 @@ class JarvisChatHistory:
         ),
         (
             re.compile(
-            r"(?i)([?&](?:access[_-]?token|api[_-]?(?:key|token)|client_secret|"
-            r"key|password|secret|token)=)[^&#\s]+"
+                r"(?i)([?&](?:access[_-]?token|api[_-]?(?:key|token)|client_secret|"
+                r"key|password|secret|token)=)[A-Za-z0-9._~+/-]{12,}"
             ),
             r"\1[REDACTED]",
         ),
@@ -286,34 +288,40 @@ class JarvisConversations:
         for message in item.get("messages", [])[-self.MAX_MESSAGES:]:
             if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
                 continue
-            messages.append({
+            cleaned_message = {
+                "id": str(message.get("id") or uuid.uuid4().hex),
                 "role": message["role"],
                 "content": self._clean_text(message.get("content", "")),
                 "created_at": str(message.get("created_at", ""))[:40],
                 "attachments": self._clean_attachments(message.get("attachments", [])),
-            })
+            }
+            if message.get("feedback") in {"up", "down"}:
+                cleaned_message["feedback"] = message["feedback"]
+            messages.append(cleaned_message)
         title = self._clean_text(item.get("title", "New chat"), self.TITLE_CHARS).strip() or "New chat"
         return {
             "id": item["id"],
             "title": title,
             "created_at": str(item.get("created_at", ""))[:40],
             "updated_at": str(item.get("updated_at", ""))[:40],
+            "user_id": str(item.get("user_id", "owner")),
             "messages": messages,
         }
 
-    def list_conversations(self):
+    def list_conversations(self, user_id="owner"):
         with self._lock:
             data = self._load()
-            cleaned = [self._clean_conversation(item) for item in data["conversations"]]
-            if cleaned != data["conversations"]:
-                self._save({"conversations": cleaned})
+            all_cleaned = [self._clean_conversation(item) for item in data["conversations"]]
+            if all_cleaned != data["conversations"]:
+                self._save({"conversations": all_cleaned})
+            cleaned = [item for item in all_cleaned if item["user_id"] == user_id]
             return [
                 {key: item[key] for key in ("id", "title", "created_at", "updated_at")}
                 | {"message_count": len(item["messages"])}
                 for item in reversed(cleaned)
             ]
 
-    def create_conversation(self):
+    def create_conversation(self, user_id="owner"):
         with self._lock:
             data = self._load()
             now = self._now()
@@ -322,30 +330,46 @@ class JarvisConversations:
                 "title": "New chat",
                 "created_at": now,
                 "updated_at": now,
+                "user_id": user_id,
                 "messages": [],
             }
             data["conversations"].append(conversation)
-            data["conversations"] = data["conversations"][-self.MAX_CONVERSATIONS:]
+            user_conversations = [entry for entry in data["conversations"] if entry.get("user_id", "owner") == user_id]
+            keep_ids = {entry["id"] for entry in user_conversations[-self.MAX_CONVERSATIONS:]}
+            data["conversations"] = [
+                entry for entry in data["conversations"]
+                if entry.get("user_id", "owner") != user_id or entry["id"] in keep_ids
+            ]
             self._save(data)
             return self._clean_conversation(conversation)
 
-    def ensure_default(self):
+    def ensure_default(self, user_id="owner"):
         with self._lock:
             data = self._load()
-            if data["conversations"]:
-                return data["conversations"][0]["id"]
-            return self.create_conversation()["id"]
+            existing = next(
+                (item for item in data["conversations"] if item.get("user_id", "owner") == user_id),
+                None,
+            )
+            if existing:
+                return existing["id"]
+            return self.create_conversation(user_id)["id"]
 
-    def get_conversation(self, conversation_id):
+    def get_conversation(self, conversation_id, user_id="owner"):
         with self._lock:
             data = self._load()
-            item = next((entry for entry in data["conversations"] if entry["id"] == conversation_id), None)
+            item = next((
+                entry for entry in data["conversations"]
+                if entry["id"] == conversation_id and entry.get("user_id", "owner") == user_id
+            ), None)
             return self._clean_conversation(item) if item else None
 
-    def import_legacy_history(self, conversation_id, legacy_messages):
+    def import_legacy_history(self, conversation_id, legacy_messages, user_id="owner"):
         with self._lock:
             data = self._load()
-            item = next((entry for entry in data["conversations"] if entry["id"] == conversation_id), None)
+            item = next((
+                entry for entry in data["conversations"]
+                if entry["id"] == conversation_id and entry.get("user_id", "owner") == user_id
+            ), None)
             if item is None or item.get("messages") or not isinstance(legacy_messages, list):
                 return False
             messages = []
@@ -353,6 +377,7 @@ class JarvisConversations:
                 if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
                     continue
                 messages.append({
+                    "id": uuid.uuid4().hex,
                     "role": message["role"],
                     "content": self._clean_text(message.get("content", "")),
                     "created_at": str(message.get("created_at", ""))[:40],
@@ -370,20 +395,25 @@ class JarvisConversations:
             self._save(data)
             return True
 
-    def save_turn(self, conversation_id, user_message, assistant_message, attachments=None):
+    def save_turn(self, conversation_id, user_message, assistant_message, attachments=None, user_id="owner"):
         with self._lock:
             data = self._load()
-            item = next((entry for entry in data["conversations"] if entry["id"] == conversation_id), None)
+            item = next((
+                entry for entry in data["conversations"]
+                if entry["id"] == conversation_id and entry.get("user_id", "owner") == user_id
+            ), None)
             if item is None:
                 raise ValueError("Conversation does not exist.")
             now = self._now()
             user_content = self._clean_text(user_message)
             item["messages"].extend((
                 {
+                    "id": uuid.uuid4().hex,
                     "role": "user", "content": user_content, "created_at": now,
                     "attachments": self._clean_attachments(attachments),
                 },
                 {
+                    "id": uuid.uuid4().hex,
                     "role": "assistant", "content": self._clean_text(assistant_message),
                     "created_at": now, "attachments": [],
                 },
@@ -395,23 +425,52 @@ class JarvisConversations:
             self._save(data)
             return self._clean_conversation(item)
 
-    def delete_conversation(self, conversation_id):
+    def delete_conversation(self, conversation_id, user_id="owner"):
         with self._lock:
             data = self._load()
-            remaining = [item for item in data["conversations"] if item["id"] != conversation_id]
+            remaining = [
+                item for item in data["conversations"]
+                if not (item["id"] == conversation_id and item.get("user_id", "owner") == user_id)
+            ]
             if len(remaining) == len(data["conversations"]):
                 return False
             self._save({"conversations": remaining})
             return True
 
-    def clear_conversation(self, conversation_id):
+    def clear_conversation(self, conversation_id, user_id="owner"):
         with self._lock:
             data = self._load()
-            item = next((entry for entry in data["conversations"] if entry["id"] == conversation_id), None)
+            item = next((
+                entry for entry in data["conversations"]
+                if entry["id"] == conversation_id and entry.get("user_id", "owner") == user_id
+            ), None)
             if item is None:
                 return False
             item["messages"] = []
             item["title"] = "New chat"
+            item["updated_at"] = self._now()
+            self._save(data)
+            return True
+
+    def update_message(self, conversation_id, message_id, user_id="owner", *, feedback=None, delete=False):
+        with self._lock:
+            data = self._load()
+            item = next((
+                entry for entry in data["conversations"]
+                if entry["id"] == conversation_id and entry.get("user_id", "owner") == user_id
+            ), None)
+            if item is None:
+                return False
+            message = next((entry for entry in item.get("messages", []) if entry.get("id") == message_id), None)
+            if message is None or message.get("role") != "assistant":
+                return False
+            if delete:
+                item["messages"].remove(message)
+            elif feedback in {"up", "down", None}:
+                if feedback is None:
+                    message.pop("feedback", None)
+                else:
+                    message["feedback"] = feedback
             item["updated_at"] = self._now()
             self._save(data)
             return True

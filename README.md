@@ -32,6 +32,21 @@ device provides them. Attachments are limited to 5 MB and supported text/code
 and image formats through `POST /api/upload`; temporary uploads live outside
 the repository and expire after 24 hours.
 
+## Optional account access
+
+Set `JARVIS_AUTH_ENABLED=true` to require signed sessions. Bootstrap the owner
+with `JARVIS_OWNER_PASSCODE` (at least 8 characters) and optionally set
+`JARVIS_OWNER_VOICE_PHRASE`; if no phrase is set, a one-time phrase is generated
+for voice re-verification. Keep `JARVIS_SESSION_SECRET` stable across deploys
+to preserve sessions. Users, hashed passcodes, isolated conversations, and
+upgrade proposals are stored in gitignored JSON. Owner invites create `trusted`
+or daily-rate-limited `guest` accounts. Voice checks use speech-to-text phrase
+matching plus the passcode, not biometric voice identification.
+
+The owner-only Integrations Hub reads WordPress, Blogger, and GitHub settings
+from environment variables only; Gmail remains planned. Upgrade proposals
+record owner decisions but never modify live files or execute automatically.
+
 ## Deploy on Railway or Render
 
 Create a web service from this repository and use the included `Procfile`.

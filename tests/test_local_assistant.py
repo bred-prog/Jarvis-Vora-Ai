@@ -1,10 +1,13 @@
 from io import BytesIO
+import json
 import struct
 import zlib
 
 from jarvis.coding_intelligence import CodingIntelligence
+from jarvis.auth import JarvisAuth
 from jarvis.memory_engine import JarvisChatHistory, JarvisConversations, JarvisMemory
 from jarvis.orchestrator import JarvisOrchestrator
+from jarvis.self_upgrade import SelfUpgradeProposals
 from jarvis.server import app
 from jarvis.tool_router import JarvisToolRouter
 
@@ -232,13 +235,27 @@ def test_chat_history_redacts_secrets_and_obeys_cap(tmp_path):
     assert "demo-secret" not in raw_history
 
 
+def test_secret_redaction_preserves_prose_and_removes_credentials():
+    prose = "Full visual analysis is ready when a vision-capable API key is configured."
+    assert JarvisChatHistory.redact_secrets(prose) == prose
+    content = (
+        "GROQ_API_KEY=history-sentinel "
+        "OPENROUTER_API_KEY: sk-or-1234567890abcdefghijkl "
+        "Bearer demo-secret-value"
+    )
+    redacted = JarvisChatHistory.redact_secrets(content)
+    assert "history-sentinel" not in redacted
+    assert "sk-or-1234567890abcdefghijkl" not in redacted
+    assert "demo-secret-value" not in redacted
+
+
 def test_conversation_storage_redacts_secrets(tmp_path):
     store = JarvisConversations(str(tmp_path / "conversations.json"))
     conversation = store.create_conversation()
     store.save_turn(
         conversation["id"],
         "GROQ_API_KEY=thread-sentinel",
-        "Authorization: Bearer tiny",
+        "Authorization: Bearer test-secret-token",
         attachments=[{
             "id": "a" * 32,
             "name": "OPENROUTER_API_KEY=filename-secret.txt",
@@ -248,7 +265,7 @@ def test_conversation_storage_redacts_secrets(tmp_path):
     )
     saved_file = (tmp_path / "conversations.json").read_text(encoding="utf-8")
     assert "thread-sentinel" not in saved_file
-    assert "Bearer tiny" not in saved_file
+    assert "test-secret-token" not in saved_file
     assert "filename-secret" not in saved_file
     assert "[REDACTED]" in store.get_conversation(conversation["id"])["messages"][0]["attachments"][0]["name"]
 
@@ -329,6 +346,17 @@ def test_conversation_threads_create_title_load_and_delete(monkeypatch, tmp_path
     assert [item["role"] for item in loaded.json["messages"]] == ["user", "assistant"]
     listed = client.get("/api/conversations")
     assert listed.json["conversations"][0]["id"] == conversation_id
+    assistant_id = loaded.json["messages"][1]["id"]
+    feedback = client.patch(
+        f"/api/conversations/{conversation_id}/messages/{assistant_id}",
+        json={"feedback": "up"},
+    )
+    assert feedback.json["success"] is True
+    assert client.get(f"/api/conversations/{conversation_id}").json["messages"][1]["feedback"] == "up"
+    assert client.delete(
+        f"/api/conversations/{conversation_id}/messages/{assistant_id}"
+    ).json["success"] is True
+    assert len(client.get(f"/api/conversations/{conversation_id}").json["messages"]) == 1
     assert client.delete(f"/api/conversations/{conversation_id}").json["success"] is True
     assert client.get(f"/api/conversations/{conversation_id}").status_code == 404
 
@@ -409,3 +437,190 @@ def test_uploaded_file_size_limit(monkeypatch):
         content_type="multipart/form-data",
     )
     assert response.status_code == 413
+
+
+def build_auth_for_server(monkeypatch, tmp_path, *, inactivity_days=7):
+    import jarvis.server as server
+
+    monkeypatch.setenv("JARVIS_OWNER_PASSCODE", "owner-passcode-test")
+    monkeypatch.setenv("JARVIS_OWNER_VOICE_PHRASE", "Simply Vora opens the door")
+    auth = JarvisAuth(
+        str(tmp_path / "users.json"),
+        secret="test-session-secret",
+        enabled=True,
+        inactivity_days=inactivity_days,
+    )
+    monkeypatch.setattr(server, "auth", auth)
+    monkeypatch.setattr(server, "conversations", JarvisConversations(str(tmp_path / "conversations.json")))
+    monkeypatch.setattr(server, "upgrade_proposals", SelfUpgradeProposals(str(tmp_path / "upgrades.json")))
+    monkeypatch.setattr(server, "chat_history", JarvisChatHistory(str(tmp_path / "legacy-history.json")))
+    monkeypatch.setattr(server, "memory", JarvisMemory(str(tmp_path / "owner-memory.json")))
+    monkeypatch.setattr(server.orchestrator, "memory", server.memory)
+    monkeypatch.setattr(server, "DEFAULT_CONVERSATION_ID", server.conversations.ensure_default("owner"))
+    monkeypatch.setattr(server, "GROQ_API_KEY", "")
+    monkeypatch.setattr(server, "OPENROUTER_API_KEY", "")
+    server.memory.remember("owner", "The owner private project is Blue Heron.")
+    return server, auth
+
+
+def test_auth_roles_isolate_conversations_memories_and_owner_integrations(monkeypatch, tmp_path):
+    server, auth = build_auth_for_server(monkeypatch, tmp_path)
+    client = app.test_client()
+    owner_login = client.post("/api/auth/login", json={
+        "username": "owner", "passcode": "owner-passcode-test",
+    })
+    assert owner_login.status_code == 200
+    owner_thread = client.post("/api/conversations")
+    assert owner_thread.status_code == 201
+    owner_id = owner_thread.json["id"]
+    owner_upload = client.post(
+        "/api/upload",
+        data={"file": (BytesIO(b"owner-only"), "owner.txt")},
+        content_type="multipart/form-data",
+    )
+    assert owner_upload.status_code == 201
+    assert client.get("/api/integrations").status_code == 200
+    assert client.get("/api/upgrades").status_code == 200
+
+    trusted = auth.create_user("family", "trusted", "trusted-passcode")
+    guest = auth.create_user("friend", "guest", "guest-passcode", daily_limit=1)
+    assert client.get("/api/auth/users").status_code == 200
+    assert client.get("/api/auth/invites").status_code == 405
+
+    family_client = app.test_client()
+    assert family_client.post("/api/auth/login", json={
+        "username": "family", "passcode": "trusted-passcode",
+    }).status_code == 200
+    assert family_client.get("/api/integrations").status_code == 403
+    assert family_client.get("/api/upgrades").status_code == 403
+    assert family_client.get("/api/conversations").json["conversations"] == []
+    assert family_client.post("/chat", json={"message": "I prefer mint tea"}).status_code == 200
+    recall = family_client.post("/chat", json={"message": "What do you remember?"})
+    assert "I prefer mint tea" in recall.json["response"]
+    assert "Blue Heron" not in recall.json["response"]
+    private_file = family_client.post("/chat", json={"message": "Read the file README.md"})
+    assert "project-file browsing is available only to the owner" in private_file.json["response"]
+    assert family_client.get(f"/api/conversations/{owner_id}").status_code == 404
+    assert family_client.get(owner_upload.json["url"]).status_code == 404
+
+    friend_client = app.test_client()
+    assert friend_client.post("/api/auth/login", json={
+        "username": "friend", "passcode": "guest-passcode",
+    }).status_code == 200
+    first = friend_client.post("/chat", json={"message": "Hello", "mode": "deep"})
+    assert first.status_code == 200
+    assert first.json["mode"] == "Local Autonomous"
+    assert friend_client.post("/chat", json={"message": "One more"}).status_code == 429
+    assert auth.find_user("family")["role"] == "trusted"
+    assert auth.find_user("friend")["role"] == "guest"
+
+
+def test_auth_voice_phrase_normalization_and_inactivity_reverification(monkeypatch, tmp_path):
+    _server, auth = build_auth_for_server(monkeypatch, tmp_path)
+    client = app.test_client()
+    user = auth.find_user("owner")
+    data = json.loads((tmp_path / "users.json").read_text(encoding="utf-8"))
+    for saved in data["users"]:
+        if saved["id"] == user["id"]:
+            saved["last_active_at"] = "2026-01-01T00:00:00Z"
+    (tmp_path / "users.json").write_text(json.dumps(data), encoding="utf-8")
+
+    wrong = client.post("/api/auth/login", json={
+        "username": "owner", "passcode": "owner-passcode-test",
+    })
+    assert wrong.status_code == 401
+    assert wrong.json["voice_required"] is True
+    assert wrong.json["voice_phrase_prompt"] == "Simply Vora opens the door"
+    unlocked = client.post("/api/auth/login", json={
+        "username": "owner",
+        "passcode": "owner-passcode-test",
+        "voice_phrase": "SIMPLY, VORA opens the door!",
+        "voice_verified": True,
+    })
+    assert unlocked.status_code == 200
+    assert unlocked.json["user"]["role"] == "owner"
+    serialized = (tmp_path / "users.json").read_text(encoding="utf-8")
+    assert "owner-passcode-test" not in serialized
+    assert "Simply Vora opens the door" in serialized
+
+
+def test_integrations_and_approval_gated_upgrade_proposals(monkeypatch, tmp_path):
+    server, _auth = build_auth_for_server(monkeypatch, tmp_path)
+    client = app.test_client()
+    client.post("/api/auth/login", json={
+        "username": "owner", "passcode": "owner-passcode-test",
+    })
+    assert client.get("/api/integrations").json["integrations"][0]["status"] == "Not Configured"
+    gmail = client.get("/api/integrations").json["integrations"][-1]
+    assert gmail["status"] == "Planned / Not Connected"
+
+    created = client.post("/api/upgrades/propose", json={
+        "goal": "Add a safe greeting",
+        "target_files": ["jarvis/orchestrator.py", "../outside.py"],
+        "risk_level": "low",
+        "plan": "Prepare a diff and run the test suite.",
+    })
+    assert created.status_code == 201
+    proposal = created.json["proposal"]
+    assert proposal["target_files"] == ["jarvis/orchestrator.py"]
+    assert client.post(
+        f"/api/upgrades/{proposal['id']}/decision", json={"decision": "approve"}
+    ).json["proposal"]["execution"].startswith("Not executed")
+
+    rejected = client.post("/api/upgrades/propose", json={
+        "goal": "Improve accessibility",
+        "target_files": ["jarvis/templates/index.html"],
+        "risk_level": "medium",
+        "plan": "Review keyboard and screen-reader access.",
+    })
+    rejected_id = rejected.json["proposal"]["id"]
+    decision = client.post(
+        f"/api/upgrades/{rejected_id}/decision", json={"decision": "reject"}
+    )
+    assert decision.json["proposal"]["status"] == "rejected"
+
+    family = _auth.create_user("trusted-one", "trusted", "trusted-passcode")
+    trusted_client = app.test_client()
+    trusted_client.post("/api/auth/login", json={
+        "username": "trusted-one", "passcode": "trusted-passcode",
+    })
+    assert trusted_client.get("/api/integrations").status_code == 403
+    assert trusted_client.post("/api/upgrades/propose", json={}).status_code == 403
+    assert family["role"] == "trusted"
+
+
+def test_chat_upgrade_request_creates_proposal_without_modifying_files(monkeypatch, tmp_path):
+    server, _auth = build_auth_for_server(monkeypatch, tmp_path)
+    client = app.test_client()
+    client.post("/api/auth/login", json={
+        "username": "owner", "passcode": "owner-passcode-test",
+    })
+    conversation_id = client.post("/api/conversations").json["id"]
+    response = client.post("/chat", json={
+        "message": "Please upgrade yourself to improve your abilities",
+        "conversation_id": conversation_id,
+    })
+    assert response.status_code == 200
+    assert "will not modify live files" in response.json["response"]
+    proposals = client.get("/api/upgrades").json["proposals"]
+    assert len(proposals) == 1
+    assert proposals[0]["status"] == "pending"
+
+
+def test_invite_endpoint_returns_one_time_passcode_but_stores_only_hash(monkeypatch, tmp_path):
+    server, _auth = build_auth_for_server(monkeypatch, tmp_path)
+    client = app.test_client()
+    client.post("/api/auth/login", json={
+        "username": "owner", "passcode": "owner-passcode-test",
+    })
+    invited = client.post("/api/auth/invites", json={
+        "username": "new-guest",
+        "role": "guest",
+        "daily_limit": 4,
+    })
+    assert invited.status_code == 201
+    assert len(invited.json["passcode"]) >= 8
+    assert invited.json["voice_phrase"]
+    saved = (tmp_path / "users.json").read_text(encoding="utf-8")
+    assert invited.json["passcode"] not in saved
+    assert invited.json["voice_phrase"] in saved

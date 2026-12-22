@@ -10,10 +10,13 @@ from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, render_template, send_from_directory
+from flask import Flask, jsonify, request, render_template, send_from_directory, make_response
 from werkzeug.utils import secure_filename
 
 from .memory_engine import JarvisChatHistory, JarvisConversations, JarvisMemory
+from .auth import JarvisAuth
+from .integrations import integrations
+from .self_upgrade import SelfUpgradeProposals
 from .web_intelligence import WebIntelligence
 from .tool_router import JarvisToolRouter
 from .file_intelligence import FileIntelligence
@@ -49,6 +52,8 @@ knowledge = load_json_file(KNOWLEDGE_PATH, {})
 MEMORY_PATH = BASE_DIR / "memory" / "memories.json"
 CHAT_HISTORY_PATH = BASE_DIR / "memory" / "chat_history.json"
 CONVERSATIONS_PATH = BASE_DIR / "memory" / "conversations.json"
+USERS_PATH = BASE_DIR / "memory" / "users.json"
+UPGRADE_PROPOSALS_PATH = BASE_DIR / "memory" / "upgrade_proposals.json"
 UPLOAD_DIR = Path(tempfile.gettempdir()) / "jarvis-vora-uploads"
 UPLOAD_MAX_BYTES = 5 * 1024 * 1024
 UPLOAD_MAX_TOTAL_BYTES = 50 * 1024 * 1024
@@ -60,6 +65,8 @@ UPLOAD_EXTENSIONS = {
 memory = JarvisMemory(str(MEMORY_PATH))
 chat_history = JarvisChatHistory(str(CHAT_HISTORY_PATH))
 conversations = JarvisConversations(str(CONVERSATIONS_PATH))
+auth = JarvisAuth(str(USERS_PATH))
+upgrade_proposals = SelfUpgradeProposals(str(UPGRADE_PROPOSALS_PATH))
 had_conversation_store = CONVERSATIONS_PATH.exists()
 DEFAULT_CONVERSATION_ID = conversations.ensure_default()
 if not had_conversation_store:
@@ -97,6 +104,49 @@ orchestrator = JarvisOrchestrator(
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = UPLOAD_MAX_BYTES + 64 * 1024
 pending_authorization = None
+
+
+def current_user():
+    if not auth.enabled:
+        return {"id": "owner", "username": "Owner", "role": "owner"}
+    user = auth.user_from_token(request.cookies.get(auth.COOKIE_NAME))
+    if user and auth.status(user).get("voice_reverify_required"):
+        return None
+    return user
+
+
+def require_user():
+    user = current_user()
+    if user:
+        if auth.enabled:
+            auth.touch(user["id"])
+        return user, None
+    return None, (jsonify({"error": "Please unlock Jarvis-Vora to continue."}), 401)
+
+
+def require_owner():
+    user, error = require_user()
+    if error:
+        return None, error
+    if user.get("role") != "owner":
+        return None, (jsonify({"error": "This feature is available to the owner only."}), 403)
+    return user, None
+
+
+def user_conversation_or_default(user):
+    user_id = user.get("id", "owner")
+    conversation_id = request.args.get("conversation_id")
+    if conversation_id:
+        return conversations.get_conversation(conversation_id, user_id), conversation_id
+    default_id = conversations.ensure_default(user_id)
+    return conversations.get_conversation(default_id, user_id), default_id
+
+
+def scoped_memory(user):
+    if user.get("role") == "owner":
+        return memory
+    path = BASE_DIR / "memory" / "user_memories" / f"{user['id']}.json"
+    return JarvisMemory(str(path))
 
 
 @app.errorhandler(413)
@@ -216,11 +266,12 @@ def get_safe_file_path(filename):
     return None
 
 
-def get_memory_context(message):
+def get_memory_context(message, memory_store=None):
+    memory_store = memory_store or memory
     if not config.get("memory_enabled", True):
         return ""
     try:
-        relevant = memory.get_relevant(message, limit=10)
+        relevant = memory_store.get_relevant(message, limit=10)
         return json.dumps(relevant, ensure_ascii=False, indent=2) if relevant else ""
     except Exception:
         return ""
@@ -342,7 +393,7 @@ def select_provider_chain(user_message, route="general", mode="auto"):
     return chain
 
 
-def build_system_prompt(user_message, extra_context=""):
+def build_system_prompt(user_message, extra_context="", memory_store=None):
     return f"""
 You are SimplyVora Jarvis, a sharp personal AI assistant and SEO strategist for SimplyVora (https://simplyvora.com).
 
@@ -362,14 +413,14 @@ SimplyVora knowledge:
 {json.dumps(knowledge, ensure_ascii=False, indent=2)}
 
 Relevant persistent memory:
-{get_memory_context(user_message)}
+{get_memory_context(user_message, memory_store)}
 
 Additional tool context:
 {extra_context}
 """
 
 
-def ask_ai(user_message, extra_context="", route="general", mode="auto", conversation_history=None):
+def ask_ai(user_message, extra_context="", route="general", mode="auto", conversation_history=None, memory_store=None):
     chain = select_provider_chain(user_message, route=route, mode=mode)
     if not chain:
         return {
@@ -377,7 +428,7 @@ def ask_ai(user_message, extra_context="", route="general", mode="auto", convers
             "provider": "None",
             "model": "None",
         }
-    system_prompt = build_system_prompt(user_message, extra_context)
+    system_prompt = build_system_prompt(user_message, extra_context, memory_store)
     errors = []
     for provider, url, api_key, model in chain:
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -422,13 +473,173 @@ def home():
     return render_template("index.html")
 
 
+@app.route("/api/auth/status", methods=["GET"])
+def auth_status():
+    user = auth.user_from_token(request.cookies.get(auth.COOKIE_NAME)) if auth.enabled else current_user()
+    result = auth.status(user)
+    if auth.enabled and result.get("voice_reverify_required"):
+        result["authenticated"] = False
+        result["username"] = user.get("username")
+        result["user"] = None
+    elif auth.enabled and not user:
+        result["authenticated"] = False
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    if not auth.enabled:
+        return jsonify({"success": True, "user": {"username": "Owner", "role": "owner"}})
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username") or "owner")
+    user, error = auth.authenticate(
+        username,
+        data.get("passcode", ""),
+        data.get("voice_phrase"),
+        voice_verified=bool(data.get("voice_verified")),
+    )
+    if user is None:
+        response = {"success": False, "error": error}
+        if "voice phrase" in error.lower():
+            saved_user = auth.find_user(username)
+            response["voice_required"] = True
+            response["voice_phrase_prompt"] = saved_user.get("voice_prompt", "") if saved_user else ""
+            response["message"] = (
+                "Read the displayed phrase aloud, then submit it with your passcode. "
+                "This checks speech-to-text transcription, not biometric voice identity."
+            )
+        return jsonify(response), 401
+    token = auth.issue_token(user)
+    response = make_response(jsonify({"success": True, "user": auth.public_user(user)}))
+    response.set_cookie(
+        auth.COOKIE_NAME,
+        token,
+        max_age=auth.session_seconds,
+        httponly=True,
+        secure=(
+            request.is_secure
+            or bool(os.getenv("RAILWAY_ENVIRONMENT"))
+            or bool(os.getenv("RENDER"))
+        ),
+        samesite="Strict",
+        path="/",
+    )
+    return response
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    response = jsonify({"success": True})
+    response.delete_cookie(auth.COOKIE_NAME, path="/", httponly=True, samesite="Strict")
+    return response
+
+
+@app.route("/api/auth/users", methods=["GET"])
+def auth_users():
+    _user, error = require_owner()
+    if error:
+        return error
+    return jsonify({"users": auth.list_users()})
+
+
+@app.route("/api/auth/invites", methods=["POST"])
+def auth_invite():
+    owner, error = require_owner()
+    if error:
+        return error
+    import secrets as secure_random
+
+    data = request.get_json(silent=True) or {}
+    passcode = str(data.get("passcode") or secure_random.token_urlsafe(12))
+    voice_phrase = str(data.get("voice_phrase") or "")
+    try:
+        user = auth.create_user(
+            data.get("username") or f"{data.get('role', 'guest')}-{uuid.uuid4().hex[:6]}",
+            data.get("role", "guest"),
+            passcode,
+            voice_phrase,
+            data.get("daily_limit", 15),
+        )
+    except (ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({
+        "user": user,
+        "passcode": passcode,
+        "voice_phrase": auth.find_user(user["username"]).get("voice_prompt"),
+        "created_by": owner.get("username"),
+    }), 201
+
+
+@app.route("/api/integrations", methods=["GET"])
+def api_integrations():
+    _user, error = require_owner()
+    if error:
+        return error
+    return jsonify({"integrations": integrations.list_integrations()})
+
+
+@app.route("/api/upgrades", methods=["GET"])
+def api_upgrades():
+    _user, error = require_owner()
+    if error:
+        return error
+    return jsonify({"proposals": upgrade_proposals.list_proposals()})
+
+
+@app.route("/api/upgrades/propose", methods=["POST"])
+def api_propose_upgrade():
+    user, error = require_owner()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    try:
+        proposal = upgrade_proposals.propose(
+            data.get("goal"),
+            data.get("target_files", []),
+            data.get("risk_level", "medium"),
+            data.get("plan"),
+            created_by=user.get("username", "owner"),
+        )
+    except (ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"proposal": proposal}), 201
+
+
+@app.route("/api/upgrades/<proposal_id>/decision", methods=["POST"])
+def api_upgrade_decision(proposal_id):
+    user, error = require_owner()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    try:
+        proposal = upgrade_proposals.decide(
+            proposal_id, data.get("decision"), decided_by=user.get("username", "owner")
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if proposal is None:
+        return jsonify({"error": "Upgrade proposal not found."}), 404
+    return jsonify({"proposal": proposal})
+
+
 @app.route("/status")
 def status():
+    viewer = current_user()
     active_status = orchestrator.get_status(
         hybrid=bool(GROQ_API_KEY or OPENROUTER_API_KEY),
         groq_configured=bool(GROQ_API_KEY),
         openrouter_configured=bool(OPENROUTER_API_KEY),
     )
+    if auth.enabled:
+        try:
+            active_status["memory_count"] = (
+                len(scoped_memory(viewer).get_all()) if viewer else 0
+            )
+        except (OSError, ValueError, TypeError):
+            app.logger.exception("Could not load viewer memory count")
+            active_status["memory_count"] = 0
     primary_fast_model = GROQ_FAST_MODEL if GROQ_API_KEY else OPENROUTER_FAST_MODEL
     primary_deep_model = GROQ_DEEP_MODEL if GROQ_API_KEY else OPENROUTER_DEEP_MODEL
     fallback_enabled = bool(GROQ_API_KEY and OPENROUTER_API_KEY)
@@ -452,30 +663,51 @@ def status():
         "memory_count": active_status["memory_count"],
         "knowledge_base_loaded": active_status["knowledge_base_loaded"],
         "knowledge_base_sections": active_status["knowledge_base_sections"],
+        "auth_enabled": auth.enabled,
     })
 
 
 def chat_json_response(user_message, response, conversation_id=None, attachments=None, **extra):
+    user = extra.pop("_user", None) or {"id": "owner"}
     conversation_id = conversation_id or DEFAULT_CONVERSATION_ID
+    if user.get("role") == "owner":
+        try:
+            chat_history.save_chat_turn(user_message, response)
+        except (OSError, ValueError, TypeError):
+            app.logger.exception("Could not persist chat history")
+            response += "\n\nI couldn't save this conversation to persistent chat history."
+    saved_conversation = None
     try:
-        chat_history.save_chat_turn(user_message, response)
-    except (OSError, ValueError, TypeError):
-        app.logger.exception("Could not persist chat history")
-        response += "\n\nI couldn't save this conversation to persistent chat history."
-    try:
-        conversations.save_turn(conversation_id, user_message, response, attachments=attachments)
+        saved_conversation = conversations.save_turn(
+            conversation_id,
+            user_message,
+            response,
+            attachments=attachments,
+            user_id=user.get("id", "owner"),
+        )
     except (OSError, ValueError, TypeError):
         app.logger.exception("Could not persist conversation thread")
         response += "\n\nI couldn't save this message to its conversation thread."
+    if auth.enabled:
+        auth.touch(user["id"])
     payload = {"response": response, **extra}
     payload["conversation_id"] = conversation_id
+    if saved_conversation and saved_conversation.get("messages"):
+        payload["message_id"] = saved_conversation["messages"][-1].get("id")
     return jsonify(payload)
 
 
 @app.route("/api/history", methods=["GET"])
 def get_chat_history():
+    user, error = require_user()
+    if error:
+        return error
     try:
-        messages = chat_history.get_chat_history()
+        if not auth.enabled:
+            messages = chat_history.get_chat_history()
+        else:
+            conversation, _conversation_id = user_conversation_or_default(user)
+            messages = conversation["messages"] if conversation else []
     except (OSError, ValueError, TypeError) as exc:
         app.logger.exception("Could not load chat history")
         return jsonify({"error": "Chat history could not be loaded."}), 500
@@ -486,8 +718,17 @@ def get_chat_history():
 
 @app.route("/api/history/clear", methods=["POST"])
 def clear_chat_history():
+    user, error = require_user()
+    if error:
+        return error
     try:
-        chat_history.clear_chat_history()
+        if not auth.enabled:
+            chat_history.clear_chat_history()
+        else:
+            _conversation, conversation_id = user_conversation_or_default(user)
+            conversations.clear_conversation(conversation_id, user_id=user.get("id", "owner"))
+            if user.get("role") == "owner":
+                chat_history.clear_chat_history()
     except (OSError, ValueError, TypeError) as exc:
         app.logger.exception("Could not clear chat history")
         return jsonify({"success": False, "error": "Chat history could not be cleared."}), 500
@@ -496,19 +737,27 @@ def clear_chat_history():
 
 @app.route("/api/conversations", methods=["GET", "POST"])
 def conversation_collection():
+    user, error = require_user()
+    if error:
+        return error
+    user_id = user.get("id", "owner")
     if request.method == "POST":
         try:
-            conversation = conversations.create_conversation()
+            conversation = conversations.create_conversation(user_id)
         except (OSError, ValueError, TypeError):
             app.logger.exception("Could not create conversation")
             return jsonify({"error": "A new conversation could not be created."}), 500
-        response = jsonify(conversation)
+        response = jsonify({key: value for key, value in conversation.items() if key != "user_id"})
         response.status_code = 201
         response.headers["Cache-Control"] = "no-store"
+        if auth.enabled:
+            auth.touch(user["id"])
         return response
     try:
-        response = jsonify({"conversations": conversations.list_conversations()})
+        response = jsonify({"conversations": conversations.list_conversations(user_id)})
         response.headers["Cache-Control"] = "no-store"
+        if auth.enabled:
+            auth.touch(user_id)
         return response
     except (OSError, ValueError, TypeError):
         app.logger.exception("Could not list conversations")
@@ -518,29 +767,67 @@ def conversation_collection():
 @app.route("/api/conversations/<conversation_id>", methods=["GET", "DELETE"])
 def conversation_detail(conversation_id):
     global DEFAULT_CONVERSATION_ID
+    user, error = require_user()
+    if error:
+        return error
+    user_id = user.get("id", "owner")
     if not re.fullmatch(r"[a-f0-9]{32}", conversation_id):
         return jsonify({"error": "Conversation not found."}), 404
     if request.method == "DELETE":
         try:
-            deleted = conversations.delete_conversation(conversation_id)
+            deleted = conversations.delete_conversation(conversation_id, user_id)
         except (OSError, ValueError, TypeError):
             app.logger.exception("Could not delete conversation")
             return jsonify({"error": "Conversation could not be deleted."}), 500
         if not deleted:
             return jsonify({"error": "Conversation not found."}), 404
-        if conversation_id == DEFAULT_CONVERSATION_ID:
-            DEFAULT_CONVERSATION_ID = conversations.ensure_default()
+        if conversation_id == DEFAULT_CONVERSATION_ID and user_id == "owner":
+            DEFAULT_CONVERSATION_ID = conversations.ensure_default("owner")
         return jsonify({"success": True, "conversation_id": conversation_id})
     try:
-        conversation = conversations.get_conversation(conversation_id)
+        conversation = conversations.get_conversation(conversation_id, user_id)
     except (OSError, ValueError, TypeError):
         app.logger.exception("Could not load conversation")
         return jsonify({"error": "Conversation could not be loaded."}), 500
     if conversation is None:
         return jsonify({"error": "Conversation not found."}), 404
-    response = jsonify(conversation)
+    response = jsonify({key: value for key, value in conversation.items() if key != "user_id"})
     response.headers["Cache-Control"] = "no-store"
+    if auth.enabled:
+        auth.touch(user_id)
     return response
+
+
+@app.route("/api/conversations/<conversation_id>/messages/<message_id>", methods=["PATCH", "DELETE"])
+def conversation_message(conversation_id, message_id):
+    user, error = require_user()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    if request.method == "DELETE":
+        updated = conversations.update_message(
+            conversation_id, message_id, user.get("id", "owner"), delete=True
+        )
+    else:
+        feedback = data.get("feedback")
+        if feedback not in {"up", "down", None}:
+            return jsonify({"error": "Feedback must be up or down."}), 400
+        updated = conversations.update_message(
+            conversation_id, message_id, user.get("id", "owner"), feedback=feedback
+        )
+    if not updated:
+        return jsonify({"error": "Assistant message not found."}), 404
+    return jsonify({"success": True})
+
+
+@app.route("/api/auth/last-active", methods=["POST"])
+def auth_touch():
+    user, error = require_user()
+    if error:
+        return error
+    if auth.enabled:
+        auth.touch(user["id"])
+    return jsonify({"success": True})
 
 
 def _upload_path(upload_id):
@@ -564,13 +851,15 @@ def _upload_path(upload_id):
     return None, None
 
 
-def _uploaded_attachment(upload_id):
+def _uploaded_attachment(upload_id, user_id):
     path, extension = _upload_path(upload_id)
     if path is None:
         return None, None, None
     data = path.read_bytes()
     with (UPLOAD_DIR / f"{upload_id}.meta.json").open("r", encoding="utf-8") as file:
         saved_metadata = json.load(file)
+    if saved_metadata.get("user_id", "owner") != user_id:
+        return None, None, None
     attachment = {
         "id": upload_id,
         "name": saved_metadata["name"],
@@ -642,6 +931,9 @@ def _inspect_upload(attachment, path, data):
 
 @app.route("/api/upload", methods=["POST"])
 def upload_file():
+    user, error = require_user()
+    if error:
+        return error
     uploaded = request.files.get("file")
     if uploaded is None or not uploaded.filename:
         return jsonify({"error": "Choose a file to upload."}), 400
@@ -675,7 +967,11 @@ def upload_file():
         os.chmod(destination, 0o600)
         metadata_path = UPLOAD_DIR / f"{attachment_id}.meta.json"
         with metadata_path.open("x", encoding="utf-8") as file:
-            json.dump({"name": attachment["name"], "extension": extension}, file)
+            json.dump({
+                "name": attachment["name"],
+                "extension": extension,
+                "user_id": user.get("id", "owner"),
+            }, file)
         os.chmod(metadata_path, 0o600)
     except (UnicodeDecodeError, ValueError) as exc:
         (UPLOAD_DIR / f"{attachment_id}{extension}").unlink(missing_ok=True)
@@ -694,8 +990,18 @@ def upload_file():
 
 @app.route("/api/uploads/<upload_id>", methods=["GET"])
 def get_uploaded_file(upload_id):
+    user, error = require_user()
+    if error:
+        return error
     path, extension = _upload_path(upload_id)
     if path is None:
+        return jsonify({"error": "Upload not found."}), 404
+    try:
+        with (UPLOAD_DIR / f"{upload_id}.meta.json").open("r", encoding="utf-8") as file:
+            owner_id = json.load(file).get("user_id", "owner")
+    except (OSError, ValueError, AttributeError):
+        return jsonify({"error": "Upload not found."}), 404
+    if owner_id != user.get("id", "owner"):
         return jsonify({"error": "Upload not found."}), 404
     mimetypes = {
         ".txt": "text/plain", ".md": "text/plain", ".py": "text/plain",
@@ -715,6 +1021,11 @@ def get_uploaded_file(upload_id):
 @app.route("/chat", methods=["POST"])
 def chat():
     global DEFAULT_CONVERSATION_ID
+    user, error = require_user()
+    if error:
+        return error
+    user_id = user.get("id", "owner")
+    role = user.get("role", "owner")
     data = request.get_json(silent=True) or {}
     message = data.get("message", "")
     if not isinstance(message, str):
@@ -729,7 +1040,7 @@ def chat():
     try:
         for item in raw_attachments:
             upload_id = item.get("id") if isinstance(item, dict) else item
-            attachment, path, content = _uploaded_attachment(upload_id)
+            attachment, path, content = _uploaded_attachment(upload_id, user_id)
             if attachment is None:
                 return jsonify({"response": "One of those uploads expired. Please attach it again."}), 400
             attachments.append(attachment)
@@ -740,16 +1051,26 @@ def chat():
         return jsonify({"response": "Please give me a message or task."})
     if not message:
         message = "Please inspect my uploaded attachments."
-    conversation_id = data.get("conversation_id") or DEFAULT_CONVERSATION_ID
+    if role == "guest":
+        if not auth.check_and_increment_guest(user):
+            return jsonify({"response": "You’ve reached today’s guest message limit. Please try again tomorrow."}), 429
+        mode = "fast"
+    conversation_id = data.get("conversation_id")
+    if not conversation_id:
+        try:
+            conversation_id = conversations.ensure_default(user_id)
+        except (OSError, ValueError, TypeError):
+            app.logger.exception("Could not create a default conversation")
+            return jsonify({"response": "The conversation store is unavailable."}), 500
     if not isinstance(conversation_id, str) or not re.fullmatch(r"[a-f0-9]{32}", conversation_id):
         return jsonify({"response": "That conversation could not be found."}), 404
     try:
-        conversation_state = conversations.get_conversation(conversation_id)
+        conversation_state = conversations.get_conversation(conversation_id, user_id)
         conversation_exists = conversation_state is not None
-        if not data.get("conversation_id") and not conversation_exists:
-            DEFAULT_CONVERSATION_ID = conversations.ensure_default()
+        if not data.get("conversation_id") and not conversation_exists and user_id == "owner":
+            DEFAULT_CONVERSATION_ID = conversations.ensure_default(user_id)
             conversation_id = DEFAULT_CONVERSATION_ID
-            conversation_state = conversations.get_conversation(conversation_id)
+            conversation_state = conversations.get_conversation(conversation_id, user_id)
             conversation_exists = conversation_state is not None
     except (OSError, ValueError, TypeError):
         app.logger.exception("Could not verify conversation")
@@ -757,13 +1078,57 @@ def chat():
     if not conversation_exists:
         return jsonify({"response": "That conversation could not be found."}), 404
 
-    hybrid = bool(GROQ_API_KEY or OPENROUTER_API_KEY)
-    execution = orchestrator.execute(
+    self_upgrade_request = bool(re.search(
+        r"\b(?:upgrade|improve|modify|change|update)\b.{0,50}\b(?:yourself|your code|jarvis|your abilities)\b",
         message,
-        hybrid=hybrid,
-        groq_configured=bool(GROQ_API_KEY),
-        openrouter_configured=bool(OPENROUTER_API_KEY),
-    )
+        re.IGNORECASE,
+    ))
+    if self_upgrade_request:
+        if role != "owner":
+            local_response = "Self-upgrade proposals are restricted to the owner. I won’t change live files."
+        else:
+            proposal = upgrade_proposals.propose(
+                goal=message,
+                target_files=["jarvis/orchestrator.py"],
+                risk_level="medium",
+                plan=(
+                    "Review the requested behavior, prepare changes on a separate branch, run the focused and full "
+                    "test suites, and submit a diff for explicit owner approval. No live production files will be edited."
+                ),
+                created_by=user.get("username", "owner"),
+            )
+            local_response = (
+                f"I’ve prepared proposal {proposal['id']} for your review. "
+                "It will not modify live files; approve or reject it in the Upgrades panel."
+            )
+        return chat_json_response(
+            message, local_response, conversation_id=conversation_id,
+            attachments=attachments, _user=user, provider="Local",
+            model="Approval-Gated Proposal", mode="Local Autonomous",
+        )
+
+    hybrid = bool(GROQ_API_KEY or OPENROUTER_API_KEY)
+    memory_store = scoped_memory(user)
+    assistant = orchestrator
+    if role != "owner":
+        import copy
+        assistant = copy.copy(orchestrator)
+        assistant.memory = memory_store
+    if role != "owner" and router.route(message) == "file_analysis":
+        execution = {
+            "route": "file_analysis",
+            "local_response": "For privacy, project-file browsing is available only to the owner. You can still attach a file here for me to inspect.",
+            "tool_context": {},
+            "requires_confirmation": False,
+            "needs_generation": False,
+        }
+    else:
+        execution = assistant.execute(
+            message,
+            hybrid=hybrid,
+            groq_configured=bool(GROQ_API_KEY),
+            openrouter_configured=bool(OPENROUTER_API_KEY),
+        )
     route = execution.get("route", "general_help")
     if execution.get("requires_confirmation"):
         global pending_authorization
@@ -777,6 +1142,7 @@ def chat():
             execution["local_response"],
             conversation_id=conversation_id,
             attachments=attachments,
+            _user=user,
             requires_confirmation=True,
             route=route,
             plan=execution["plan"],
@@ -806,6 +1172,7 @@ def chat():
             route=route,
             mode=mode,
             conversation_history=conversation_state["messages"],
+            memory_store=memory_store,
         )
         if result["provider"] not in ("None", "Error"):
             return chat_json_response(
@@ -813,6 +1180,7 @@ def chat():
                 result["text"],
                 conversation_id=conversation_id,
                 attachments=attachments,
+                _user=user,
                 attachments_included=attachments,
                 provider=result["provider"],
                 model=result["model"],
@@ -827,6 +1195,7 @@ def chat():
             local_response,
             conversation_id=conversation_id,
             attachments=attachments,
+            _user=user,
             attachments_included=attachments,
             provider="Local",
             model="Local Autonomous",
@@ -838,6 +1207,7 @@ def chat():
         local_response,
         conversation_id=conversation_id,
         attachments=attachments,
+        _user=user,
         attachments_included=attachments,
         provider="Local",
         model="Local Autonomous",

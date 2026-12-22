@@ -7,3 +7,8 @@ jarvis/memory/chat_history.json
 jarvis/memory/chat_history.json.tmp
 jarvis/memory/conversations.json
 jarvis/memory/conversations.json.tmp
+jarvis/memory/users.json
+jarvis/memory/users.json.tmp
+jarvis/memory/upgrade_proposals.json
+jarvis/memory/upgrade_proposals.json.tmp
+jarvis/memory/user_memories/
