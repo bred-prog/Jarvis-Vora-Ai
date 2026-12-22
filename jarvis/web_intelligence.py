@@ -1,3 +1,4 @@
+import xml.etree.ElementTree as ET
 import ipaddress
 import re
 import socket
@@ -16,9 +17,11 @@ class WebIntelligence:
 
     MAX_RESPONSE_BYTES = 1_000_000
     MAX_VISIBLE_TEXT = 20_000
-    MAX_LINK_CHECKS = 5
+    MAX_LINK_CHECKS = 15
     MAX_REDIRECTS = 5
     TIMEOUT = (5, 15)
+    MAX_SITEMAP_PAGES = 20
+    MAX_CHILD_SITEMAPS = 3
 
     def __init__(self):
         self.session = requests.Session()
@@ -283,6 +286,149 @@ class WebIntelligence:
             result["visible_text"] = result["visible_text"][:max_chars]
         return result
 
+    @staticmethod
+    def _strip_ns(tag):
+        return tag.split("}", 1)[-1].lower() if isinstance(tag, str) else ""
+
+    def _parse_sitemap_xml(self, xml_text):
+        """Return (child_sitemaps, page_urls) from a sitemap or sitemap index."""
+        child_sitemaps = []
+        page_urls = []
+        try:
+            root = ET.fromstring((xml_text or "").strip())
+        except ET.ParseError:
+            return child_sitemaps, page_urls
+        root_name = self._strip_ns(root.tag)
+        if root_name == "sitemapindex":
+            for node in root.iter():
+                if self._strip_ns(node.tag) == "loc" and node.text:
+                    loc = node.text.strip()
+                    if loc:
+                        child_sitemaps.append(loc)
+        elif root_name == "urlset":
+            for node in root.iter():
+                if self._strip_ns(node.tag) == "loc" and node.text:
+                    loc = node.text.strip()
+                    if loc:
+                        page_urls.append(loc)
+        return child_sitemaps, page_urls
+
+    def audit_sitemap(self, site_url, max_pages=None):
+        """Read-only discovery and bounded audit of same-origin sitemap URLs."""
+        limit = max_pages or self.MAX_SITEMAP_PAGES
+        parsed = urlparse(site_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return {"found": False, "sitemap_url": None, "urls_discovered": 0, "urls_audited": 0, "broken": [], "seo_issues": [], "pages": []}
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        origin_host = parsed.netloc.lower()
+
+        candidates = []
+        try:
+            robots = self._get_limited(f"{base}/robots.txt", max_bytes=65536)
+            if robots.get("success") and robots.get("status_code", 0) < 400:
+                for line in (robots.get("text") or "").splitlines():
+                    if line.lower().startswith("sitemap:"):
+                        sm_url = line.split(":", 1)[1].strip()
+                        if sm_url and sm_url not in candidates:
+                            candidates.append(sm_url)
+        except Exception:
+            pass
+        for fallback in (f"{base}/sitemap_index.xml", f"{base}/sitemap.xml"):
+            if fallback not in candidates:
+                candidates.append(fallback)
+
+        discovered_sitemap = None
+        queue = []
+        page_urls = []
+        seen_pages = set()
+        seen_sitemaps = set()
+
+        for sm_url in candidates:
+            if urlparse(sm_url).netloc.lower() != origin_host:
+                continue
+            seen_sitemaps.add(sm_url)
+            res = self._get_limited(sm_url, max_bytes=262144)
+            if not res.get("success") or res.get("status_code", 0) >= 400:
+                continue
+            child_sitemaps, urls = self._parse_sitemap_xml(res.get("text", ""))
+            if child_sitemaps or urls:
+                discovered_sitemap = sm_url
+                queue.extend([u for u in child_sitemaps if u not in seen_sitemaps])
+                for u in urls:
+                    if urlparse(u).netloc.lower() == origin_host and u not in seen_pages:
+                        seen_pages.add(u)
+                        page_urls.append(u)
+                break
+
+        fetched_children = 0
+        for child_url in queue:
+            if fetched_children >= self.MAX_CHILD_SITEMAPS or len(page_urls) >= limit:
+                break
+            if urlparse(child_url).netloc.lower() != origin_host or child_url in seen_sitemaps:
+                continue
+            seen_sitemaps.add(child_url)
+            fetched_children += 1
+            res = self._get_limited(child_url, max_bytes=262144)
+            if not res.get("success") or res.get("status_code", 0) >= 400:
+                continue
+            _, urls = self._parse_sitemap_xml(res.get("text", ""))
+            for u in urls:
+                if urlparse(u).netloc.lower() == origin_host and u not in seen_pages:
+                    seen_pages.add(u)
+                    page_urls.append(u)
+
+        if not discovered_sitemap:
+            return {"found": False, "sitemap_url": None, "urls_discovered": 0, "urls_audited": 0, "broken": [], "seo_issues": [], "pages": []}
+
+        pages = []
+        broken = []
+        seo_issues = []
+        for target in page_urls[:limit]:
+            res = self._get_limited(target, max_bytes=131072)
+            status_code = res.get("status_code")
+            if not res.get("success") or (status_code or 0) >= 400:
+                item = {
+                    "url": target,
+                    "status_code": status_code,
+                    "error": res.get("error"),
+                }
+                broken.append(item)
+                pages.append(item)
+                continue
+            info = self._extract_page(res)
+            h1_count = sum(h.get("level") == 1 for h in (info.get("headings") or []))
+            issues = []
+            if not info.get("title"):
+                issues.append("missing_title")
+            if not info.get("meta_description"):
+                issues.append("missing_meta_description")
+            if h1_count != 1:
+                issues.append(f"h1_count_{h1_count}")
+            if not info.get("canonical"):
+                issues.append("missing_canonical")
+            entry = {
+                "url": target,
+                "status_code": status_code,
+                "title": info.get("title", ""),
+                "h1_count": h1_count,
+                "has_meta_description": bool(info.get("meta_description")),
+                "canonical": info.get("canonical", ""),
+                "issues": issues,
+            }
+            pages.append(entry)
+            if issues:
+                seo_issues.append({"url": target, "issues": issues})
+
+        return {
+            "found": True,
+            "sitemap_url": discovered_sitemap,
+            "urls_discovered": len(page_urls),
+            "urls_audited": len(pages),
+            "broken": broken,
+            "seo_issues": seo_issues,
+            "pages": pages,
+        }
+
     def diagnose_url(self, url):
         fetch_result = self._get_limited(url)
         page = self._extract_page(fetch_result)
@@ -368,6 +514,19 @@ class WebIntelligence:
                 "fix": "Correct the destination URL or remove the link; prioritize internal links because they are site-controlled.",
                 "links": broken_links,
             })
+        try:
+            sitemap_audit = self.audit_sitemap(page["url"])
+        except Exception as exc:
+            sitemap_audit = {"found": False, "sitemap_url": None, "error": str(exc), "urls_discovered": 0, "urls_audited": 0, "broken": [], "seo_issues": [], "pages": []}
+        if sitemap_audit.get("broken"):
+            diagnosis.append(f"Sitemap audit found {len(sitemap_audit['broken'])} broken page(s) out of {sitemap_audit['urls_audited']} audited.")
+            fixes.append({
+                "issue": "Broken sitemap URLs",
+                "fix": "Repair, redirect (301), or remove broken URLs from your sitemap.",
+                "links": sitemap_audit["broken"],
+            })
+        if sitemap_audit.get("seo_issues"):
+            diagnosis.append(f"Sitemap audit flagged metadata/H1/canonical issues on {len(sitemap_audit['seo_issues'])} of {sitemap_audit['urls_audited']} audited page(s).")
         if not diagnosis:
             diagnosis.append("No common HTTP, metadata, or heading issues were detected in this bounded inspection.")
 
@@ -385,6 +544,7 @@ class WebIntelligence:
                 "links_found": len(page["links"]),
                 "links_checked": checked,
                 "broken_links": broken_links,
+                "sitemap_audit": sitemap_audit,
                 "common_html_problems": html_problems,
                 "visible_text_sample": page["visible_text"][:3000],
             },
