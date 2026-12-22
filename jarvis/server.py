@@ -1,13 +1,19 @@
 import json
 import os
 import re
+import struct
+import tempfile
+import time
+import uuid
+import zlib
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, render_template
+from flask import Flask, jsonify, request, render_template, send_from_directory
+from werkzeug.utils import secure_filename
 
-from .memory_engine import JarvisChatHistory, JarvisMemory
+from .memory_engine import JarvisChatHistory, JarvisConversations, JarvisMemory
 from .web_intelligence import WebIntelligence
 from .tool_router import JarvisToolRouter
 from .file_intelligence import FileIntelligence
@@ -42,8 +48,27 @@ knowledge = load_json_file(KNOWLEDGE_PATH, {})
 
 MEMORY_PATH = BASE_DIR / "memory" / "memories.json"
 CHAT_HISTORY_PATH = BASE_DIR / "memory" / "chat_history.json"
+CONVERSATIONS_PATH = BASE_DIR / "memory" / "conversations.json"
+UPLOAD_DIR = Path(tempfile.gettempdir()) / "jarvis-vora-uploads"
+UPLOAD_MAX_BYTES = 5 * 1024 * 1024
+UPLOAD_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+UPLOAD_MAX_FILES = 100
+UPLOAD_EXTENSIONS = {
+    ".txt", ".md", ".py", ".js", ".json", ".html", ".css", ".csv",
+    ".png", ".jpg", ".jpeg", ".webp",
+}
 memory = JarvisMemory(str(MEMORY_PATH))
 chat_history = JarvisChatHistory(str(CHAT_HISTORY_PATH))
+conversations = JarvisConversations(str(CONVERSATIONS_PATH))
+had_conversation_store = CONVERSATIONS_PATH.exists()
+DEFAULT_CONVERSATION_ID = conversations.ensure_default()
+if not had_conversation_store:
+    conversations.import_legacy_history(
+        DEFAULT_CONVERSATION_ID,
+        chat_history.get_chat_history(),
+    )
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+os.chmod(UPLOAD_DIR, 0o700)
 web = WebIntelligence()
 router = JarvisToolRouter()
 files = FileIntelligence()
@@ -70,7 +95,108 @@ orchestrator = JarvisOrchestrator(
 )
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = UPLOAD_MAX_BYTES + 64 * 1024
 pending_authorization = None
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({"error": "Uploads must be 5 MB or smaller."}), 413
+
+
+def image_metadata(data, extension):
+    """Validate a supported image signature and return dimensions without image libraries."""
+    width = height = None
+    if extension == ".png":
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("The file is not a valid PNG image.")
+        offset = 8
+        saw_header = saw_data = saw_end = False
+        while offset + 12 <= len(data):
+            chunk_length = int.from_bytes(data[offset:offset + 4], "big")
+            chunk_end = offset + 12 + chunk_length
+            if chunk_end > len(data):
+                break
+            chunk_type = data[offset + 4:offset + 8]
+            chunk_data = data[offset + 8:offset + 8 + chunk_length]
+            chunk_crc = int.from_bytes(data[offset + 8 + chunk_length:chunk_end], "big")
+            if zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF != chunk_crc:
+                raise ValueError("The PNG image contains a corrupt chunk.")
+            if not saw_header:
+                if chunk_type != b"IHDR" or chunk_length != 13:
+                    raise ValueError("The PNG image header is invalid.")
+                width, height = struct.unpack(">II", chunk_data[:8])
+                saw_header = True
+            elif chunk_type == b"IHDR":
+                raise ValueError("The PNG image has an unexpected duplicate header.")
+            if chunk_type == b"IDAT":
+                saw_data = True
+            if chunk_type == b"IEND":
+                if chunk_length != 0:
+                    raise ValueError("The PNG image end marker is invalid.")
+                saw_end = True
+                offset = chunk_end
+                break
+            offset = chunk_end
+        if not (saw_header and saw_data and saw_end) or offset != len(data):
+            raise ValueError("The PNG image is incomplete or malformed.")
+    elif extension in {".jpg", ".jpeg"}:
+        if not data.startswith(b"\xff\xd8"):
+            raise ValueError("The file is not a valid JPEG image.")
+        index = 2
+        scan_start = None
+        while index + 4 <= len(data):
+            if data[index] != 0xFF:
+                index += 1
+                continue
+            while index < len(data) and data[index] == 0xFF:
+                index += 1
+            if index >= len(data):
+                break
+            marker = data[index]
+            index += 1
+            if marker in {0xD8, 0xD9} or 0xD0 <= marker <= 0xD7:
+                continue
+            if index + 2 > len(data):
+                break
+            segment_length = int.from_bytes(data[index:index + 2], "big")
+            if segment_length < 2 or index + segment_length > len(data):
+                break
+            if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}:
+                if segment_length < 7:
+                    break
+                height, width = struct.unpack(">HH", data[index + 3:index + 7])
+            if marker == 0xDA:
+                scan_start = index + segment_length
+                break
+            index += segment_length
+        if width is None or scan_start is None or b"\xff\xd9" not in data[scan_start:]:
+            raise ValueError("The JPEG image is incomplete or its dimensions could not be read.")
+    else:
+        if (
+            len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP"
+            or int.from_bytes(data[4:8], "little") + 8 != len(data)
+        ):
+            raise ValueError("The file is not a valid WebP image.")
+        kind = data[12:16]
+        chunk_size = int.from_bytes(data[16:20], "little")
+        if 20 + chunk_size > len(data):
+            raise ValueError("The WebP image chunk is incomplete.")
+        if kind == b"VP8X" and chunk_size >= 10:
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+        elif kind == b"VP8L" and chunk_size >= 5 and data[20] == 0x2F:
+            bits = int.from_bytes(data[21:25], "little")
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+        elif kind == b"VP8 " and chunk_size >= 10 and data[23:26] == b"\x9d\x01\x2a":
+            width = int.from_bytes(data[26:28], "little") & 0x3FFF
+            height = int.from_bytes(data[28:30], "little") & 0x3FFF
+        else:
+            raise ValueError("The WebP image header or dimensions could not be read.")
+    if not width or not height or width > 20_000 or height > 20_000 or width * height > 20_000_000:
+        raise ValueError("The image dimensions are invalid.")
+    return {"width": width, "height": height, "format": extension.lstrip(".").upper()}
 
 
 def get_safe_file_path(filename):
@@ -243,7 +369,7 @@ Additional tool context:
 """
 
 
-def ask_ai(user_message, extra_context="", route="general", mode="auto"):
+def ask_ai(user_message, extra_context="", route="general", mode="auto", conversation_history=None):
     chain = select_provider_chain(user_message, route=route, mode=mode)
     if not chain:
         return {
@@ -262,6 +388,13 @@ def ask_ai(user_message, extra_context="", route="general", mode="auto"):
             "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
+                *[
+                    {"role": item["role"], "content": item["content"]}
+                    for item in (conversation_history or [])[-20:]
+                    if isinstance(item, dict)
+                    and item.get("role") in {"user", "assistant"}
+                    and isinstance(item.get("content"), str)
+                ],
                 {"role": "user", "content": user_message},
             ],
             "temperature": 0.25,
@@ -322,13 +455,20 @@ def status():
     })
 
 
-def chat_json_response(user_message, response, **extra):
+def chat_json_response(user_message, response, conversation_id=None, attachments=None, **extra):
+    conversation_id = conversation_id or DEFAULT_CONVERSATION_ID
     try:
         chat_history.save_chat_turn(user_message, response)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError):
         app.logger.exception("Could not persist chat history")
         response += "\n\nI couldn't save this conversation to persistent chat history."
+    try:
+        conversations.save_turn(conversation_id, user_message, response, attachments=attachments)
+    except (OSError, ValueError, TypeError):
+        app.logger.exception("Could not persist conversation thread")
+        response += "\n\nI couldn't save this message to its conversation thread."
     payload = {"response": response, **extra}
+    payload["conversation_id"] = conversation_id
     return jsonify(payload)
 
 
@@ -354,16 +494,268 @@ def clear_chat_history():
     return jsonify({"success": True, "messages": []})
 
 
+@app.route("/api/conversations", methods=["GET", "POST"])
+def conversation_collection():
+    if request.method == "POST":
+        try:
+            conversation = conversations.create_conversation()
+        except (OSError, ValueError, TypeError):
+            app.logger.exception("Could not create conversation")
+            return jsonify({"error": "A new conversation could not be created."}), 500
+        response = jsonify(conversation)
+        response.status_code = 201
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    try:
+        response = jsonify({"conversations": conversations.list_conversations()})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except (OSError, ValueError, TypeError):
+        app.logger.exception("Could not list conversations")
+        return jsonify({"error": "Conversations could not be loaded."}), 500
+
+
+@app.route("/api/conversations/<conversation_id>", methods=["GET", "DELETE"])
+def conversation_detail(conversation_id):
+    global DEFAULT_CONVERSATION_ID
+    if not re.fullmatch(r"[a-f0-9]{32}", conversation_id):
+        return jsonify({"error": "Conversation not found."}), 404
+    if request.method == "DELETE":
+        try:
+            deleted = conversations.delete_conversation(conversation_id)
+        except (OSError, ValueError, TypeError):
+            app.logger.exception("Could not delete conversation")
+            return jsonify({"error": "Conversation could not be deleted."}), 500
+        if not deleted:
+            return jsonify({"error": "Conversation not found."}), 404
+        if conversation_id == DEFAULT_CONVERSATION_ID:
+            DEFAULT_CONVERSATION_ID = conversations.ensure_default()
+        return jsonify({"success": True, "conversation_id": conversation_id})
+    try:
+        conversation = conversations.get_conversation(conversation_id)
+    except (OSError, ValueError, TypeError):
+        app.logger.exception("Could not load conversation")
+        return jsonify({"error": "Conversation could not be loaded."}), 500
+    if conversation is None:
+        return jsonify({"error": "Conversation not found."}), 404
+    response = jsonify(conversation)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _upload_path(upload_id):
+    if not re.fullmatch(r"[a-f0-9]{32}", str(upload_id)):
+        return None, None
+    metadata_path = UPLOAD_DIR / f"{upload_id}.meta.json"
+    try:
+        with metadata_path.open("r", encoding="utf-8") as file:
+            metadata = json.load(file)
+        extension = metadata.get("extension")
+        if extension in UPLOAD_EXTENSIONS:
+            path = UPLOAD_DIR / f"{upload_id}{extension}"
+            if path.is_file():
+                if time.time() - path.stat().st_mtime > 24 * 60 * 60:
+                    path.unlink(missing_ok=True)
+                    metadata_path.unlink(missing_ok=True)
+                    return None, None
+                return path, extension
+    except (OSError, ValueError, AttributeError):
+        return None, None
+    return None, None
+
+
+def _uploaded_attachment(upload_id):
+    path, extension = _upload_path(upload_id)
+    if path is None:
+        return None, None, None
+    data = path.read_bytes()
+    with (UPLOAD_DIR / f"{upload_id}.meta.json").open("r", encoding="utf-8") as file:
+        saved_metadata = json.load(file)
+    attachment = {
+        "id": upload_id,
+        "name": saved_metadata["name"],
+        "kind": "image" if extension in {".png", ".jpg", ".jpeg", ".webp"} else "file",
+        "size_bytes": len(data),
+        "url": f"/api/uploads/{upload_id}",
+    }
+    if attachment["kind"] == "image":
+        attachment.update(image_metadata(data, extension))
+    return attachment, path, data
+
+
+def cleanup_expired_uploads():
+    now = time.time()
+    total_bytes = 0
+    upload_count = 0
+    for existing in UPLOAD_DIR.iterdir():
+        if not existing.is_file():
+            continue
+        try:
+            if now - existing.stat().st_mtime > 24 * 60 * 60:
+                existing.unlink()
+                continue
+            if re.fullmatch(r"[a-f0-9]{32}\.[a-z0-9]+", existing.name):
+                total_bytes += existing.stat().st_size
+                upload_count += 1
+        except OSError:
+            app.logger.warning("Could not inspect temporary upload: %s", existing.name)
+    return total_bytes, upload_count
+
+
+def _inspect_upload(attachment, path, data):
+    if attachment["kind"] == "image":
+        return (
+            f"{attachment['name']}: {attachment['format']} image, "
+            f"{attachment['width']} × {attachment['height']} pixels, "
+            f"{attachment['size_bytes']} bytes. Full visual analysis becomes available "
+            "when a vision-capable API key is configured."
+        )
+    text = data.decode("utf-8-sig")
+    if "\x00" in text:
+        raise ValueError(f"{attachment['name']} contains binary data, not a supported text file.")
+    extension = path.suffix.lower()
+    if extension in {".py", ".js", ".json", ".html", ".css"}:
+        result = coding.analyze_code(text[:50_000], filename=path.name)
+        if not result.get("success"):
+            return f"{attachment['name']}: {result.get('error', 'I could not analyze this file.')}"
+        lines = [
+            f"{attachment['name']}: {result.get('language', 'text')}, "
+            f"{result.get('line_count', 0)} lines, {result.get('character_count', 0)} characters."
+        ]
+        if result.get("syntax_valid") is True:
+            lines.append("Syntax check passed.")
+        elif result.get("syntax_valid") is False:
+            lines.append(f"Syntax check failed: {result.get('syntax_error')}")
+        lines.extend(f"Issue: {issue}" for issue in result.get("possible_issues", [])[:5])
+        lines.extend(f"Next step: {item}" for item in result.get("suggestions", [])[:5])
+        return "\n".join(lines)
+    result = files.read_file(str(path), max_chars=5000)
+    if not result.get("success"):
+        return f"{attachment['name']}: I couldn't inspect this file: {result.get('error', 'unknown error')}"
+    content = JarvisChatHistory.redact_secrets(result.get("content", ""))
+    preview = content[:1000]
+    return (
+        f"{attachment['name']}: read {len(content)} characters. "
+        f"Preview: {preview or '(empty file)'}"
+    )
+
+
+@app.route("/api/upload", methods=["POST"])
+def upload_file():
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "Choose a file to upload."}), 400
+    original_name = secure_filename(uploaded.filename)
+    extension = Path(original_name).suffix.lower()
+    if not original_name or extension not in UPLOAD_EXTENSIONS:
+        return jsonify({"error": "That file type is not supported."}), 415
+    data = uploaded.stream.read(UPLOAD_MAX_BYTES + 1)
+    if len(data) > UPLOAD_MAX_BYTES:
+        return jsonify({"error": "Files must be 5 MB or smaller."}), 413
+    current_upload_bytes, current_upload_count = cleanup_expired_uploads()
+    if current_upload_count >= UPLOAD_MAX_FILES or current_upload_bytes + len(data) > UPLOAD_MAX_TOTAL_BYTES:
+        return jsonify({"error": "Temporary upload storage is full; try again later."}), 413
+    attachment_id = uuid.uuid4().hex
+    attachment = {
+        "id": attachment_id,
+        "name": JarvisChatHistory.redact_secrets(original_name)[:160],
+        "kind": "image" if extension in {".png", ".jpg", ".jpeg", ".webp"} else "file",
+        "size_bytes": len(data),
+    }
+    try:
+        if attachment["kind"] == "image":
+            attachment.update(image_metadata(data, extension))
+        else:
+            decoded = data.decode("utf-8-sig")
+            if "\x00" in decoded:
+                raise ValueError("This file contains binary data, not supported text.")
+        destination = UPLOAD_DIR / f"{attachment_id}{extension}"
+        with destination.open("xb") as file:
+            file.write(data)
+        os.chmod(destination, 0o600)
+        metadata_path = UPLOAD_DIR / f"{attachment_id}.meta.json"
+        with metadata_path.open("x", encoding="utf-8") as file:
+            json.dump({"name": attachment["name"], "extension": extension}, file)
+        os.chmod(metadata_path, 0o600)
+    except (UnicodeDecodeError, ValueError) as exc:
+        (UPLOAD_DIR / f"{attachment_id}{extension}").unlink(missing_ok=True)
+        return jsonify({"error": str(exc)}), 400
+    except OSError:
+        (UPLOAD_DIR / f"{attachment_id}{extension}").unlink(missing_ok=True)
+        (UPLOAD_DIR / f"{attachment_id}.meta.json").unlink(missing_ok=True)
+        app.logger.exception("Could not save uploaded file")
+        return jsonify({"error": "The upload could not be saved."}), 500
+    attachment["url"] = f"/api/uploads/{attachment_id}"
+    response = jsonify(attachment)
+    response.status_code = 201
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/uploads/<upload_id>", methods=["GET"])
+def get_uploaded_file(upload_id):
+    path, extension = _upload_path(upload_id)
+    if path is None:
+        return jsonify({"error": "Upload not found."}), 404
+    mimetypes = {
+        ".txt": "text/plain", ".md": "text/plain", ".py": "text/plain",
+        ".js": "text/plain", ".json": "text/plain", ".html": "text/plain",
+        ".css": "text/plain", ".csv": "text/plain", ".png": "image/png",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+    }
+    response = send_from_directory(
+        str(UPLOAD_DIR), path.name, mimetype=mimetypes[extension],
+        as_attachment=False, max_age=0,
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
 @app.route("/chat", methods=["POST"])
 def chat():
+    global DEFAULT_CONVERSATION_ID
     data = request.get_json(silent=True) or {}
     message = data.get("message", "")
     if not isinstance(message, str):
         return jsonify({"response": "Please send a text message."}), 400
     message = message.strip()
     mode = data.get("mode", "auto")
-    if not message:
+    raw_attachments = data.get("attachments", [])
+    if not isinstance(raw_attachments, list) or len(raw_attachments) > 10:
+        return jsonify({"response": "Please attach no more than 10 files."}), 400
+    attachments = []
+    attachment_findings = []
+    try:
+        for item in raw_attachments:
+            upload_id = item.get("id") if isinstance(item, dict) else item
+            attachment, path, content = _uploaded_attachment(upload_id)
+            if attachment is None:
+                return jsonify({"response": "One of those uploads expired. Please attach it again."}), 400
+            attachments.append(attachment)
+            attachment_findings.append(_inspect_upload(attachment, path, content))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return jsonify({"response": f"I couldn't inspect an uploaded file: {exc}"}), 400
+    if not message and not attachments:
         return jsonify({"response": "Please give me a message or task."})
+    if not message:
+        message = "Please inspect my uploaded attachments."
+    conversation_id = data.get("conversation_id") or DEFAULT_CONVERSATION_ID
+    if not isinstance(conversation_id, str) or not re.fullmatch(r"[a-f0-9]{32}", conversation_id):
+        return jsonify({"response": "That conversation could not be found."}), 404
+    try:
+        conversation_state = conversations.get_conversation(conversation_id)
+        conversation_exists = conversation_state is not None
+        if not data.get("conversation_id") and not conversation_exists:
+            DEFAULT_CONVERSATION_ID = conversations.ensure_default()
+            conversation_id = DEFAULT_CONVERSATION_ID
+            conversation_state = conversations.get_conversation(conversation_id)
+            conversation_exists = conversation_state is not None
+    except (OSError, ValueError, TypeError):
+        app.logger.exception("Could not verify conversation")
+        return jsonify({"response": "The conversation store is unavailable."}), 500
+    if not conversation_exists:
+        return jsonify({"response": "That conversation could not be found."}), 404
 
     hybrid = bool(GROQ_API_KEY or OPENROUTER_API_KEY)
     execution = orchestrator.execute(
@@ -383,12 +775,16 @@ def chat():
         return chat_json_response(
             message,
             execution["local_response"],
+            conversation_id=conversation_id,
+            attachments=attachments,
             requires_confirmation=True,
             route=route,
             plan=execution["plan"],
         )
 
     local_response = execution.get("local_response", "I couldn't complete that request locally.")
+    if attachment_findings:
+        local_response += "\n\nAttachment findings:\n" + "\n\n".join(attachment_findings)
     if hybrid and route in {
         "knowledge_query", "web_research", "url_diagnosis",
         "code_analysis", "general_help",
@@ -398,16 +794,26 @@ def chat():
                 "local_result": local_response,
                 "memory": execution.get("memory_context", []),
                 "tools": execution.get("tool_context", {}),
+                "attachment_findings": attachment_findings,
             },
             ensure_ascii=False,
             indent=2,
             default=str,
         )
-        result = ask_ai(message, extra_context=context, route=route, mode=mode)
+        result = ask_ai(
+            message,
+            extra_context=context,
+            route=route,
+            mode=mode,
+            conversation_history=conversation_state["messages"],
+        )
         if result["provider"] not in ("None", "Error"):
             return chat_json_response(
                 message,
                 result["text"],
+                conversation_id=conversation_id,
+                attachments=attachments,
+                attachments_included=attachments,
                 provider=result["provider"],
                 model=result["model"],
                 mode="Hybrid LLM",
@@ -419,6 +825,9 @@ def chat():
         return chat_json_response(
             message,
             local_response,
+            conversation_id=conversation_id,
+            attachments=attachments,
+            attachments_included=attachments,
             provider="Local",
             model="Local Autonomous",
             mode="Local Autonomous",
@@ -427,6 +836,9 @@ def chat():
     return chat_json_response(
         message,
         local_response,
+        conversation_id=conversation_id,
+        attachments=attachments,
+        attachments_included=attachments,
         provider="Local",
         model="Local Autonomous",
         mode="Hybrid LLM" if hybrid else "Local Autonomous",

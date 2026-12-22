@@ -18,7 +18,7 @@ class WebIntelligence:
     MAX_VISIBLE_TEXT = 20_000
     MAX_LINK_CHECKS = 5
     MAX_REDIRECTS = 5
-    TIMEOUT = (2, 5)
+    TIMEOUT = (5, 15)
 
     def __init__(self):
         self.session = requests.Session()

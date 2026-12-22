@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import threading
+import uuid
 from datetime import datetime
 from datetime import timezone
 
@@ -204,3 +206,212 @@ class JarvisChatHistory:
 
     def clear_chat_history(self):
         self._save([])
+
+
+class JarvisConversations:
+    """Atomic, bounded per-thread storage using the same redaction as chat history."""
+
+    MAX_CONVERSATIONS = 30
+    MAX_MESSAGES = 100
+    MAX_CONTENT_CHARS = 6000
+    TITLE_CHARS = 80
+
+    def __init__(self, conversations_file):
+        self.conversations_file = conversations_file
+        self._lock = threading.RLock()
+        folder = os.path.dirname(self.conversations_file)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        if os.path.exists(self.conversations_file):
+            os.chmod(self.conversations_file, 0o600)
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    @classmethod
+    def _clean_text(cls, value, limit=MAX_CONTENT_CHARS):
+        return JarvisChatHistory.redact_secrets(value)[:limit]
+
+    @classmethod
+    def _clean_attachments(cls, attachments):
+        cleaned = []
+        for item in attachments if isinstance(attachments, list) else []:
+            if not isinstance(item, dict):
+                continue
+            upload_id = str(item.get("id", ""))
+            if not re.fullmatch(r"[a-f0-9]{32}", upload_id):
+                continue
+            try:
+                size_bytes = int(item.get("size_bytes", 0) or 0)
+            except (TypeError, ValueError):
+                size_bytes = 0
+            entry = {
+                "id": upload_id,
+                "name": cls._clean_text(item.get("name", "attachment"), 160),
+                "kind": item.get("kind") if item.get("kind") in {"image", "file"} else "file",
+                "size_bytes": max(0, min(size_bytes, 5_000_000)),
+                "url": f"/api/uploads/{upload_id}",
+            }
+            if item.get("kind") == "image":
+                for dimension in ("width", "height"):
+                    value = item.get(dimension)
+                    if isinstance(value, int) and 0 < value <= 100_000:
+                        entry[dimension] = value
+                entry["format"] = cls._clean_text(item.get("format", ""), 12)
+            cleaned.append(entry)
+        return cleaned[:10]
+
+    def _load(self):
+        if not os.path.exists(self.conversations_file):
+            return {"conversations": []}
+        with open(self.conversations_file, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        conversations = data.get("conversations", []) if isinstance(data, dict) else []
+        return {"conversations": [
+            item for item in conversations
+            if isinstance(item, dict) and re.fullmatch(r"[a-f0-9]{32}", str(item.get("id", "")))
+        ][-self.MAX_CONVERSATIONS:]}
+
+    def _save(self, data):
+        temporary_file = self.conversations_file + ".tmp"
+        descriptor = os.open(temporary_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            json.dump(data, file, indent=2, ensure_ascii=False)
+        os.replace(temporary_file, self.conversations_file)
+
+    def _clean_conversation(self, item):
+        messages = []
+        for message in item.get("messages", [])[-self.MAX_MESSAGES:]:
+            if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
+                continue
+            messages.append({
+                "role": message["role"],
+                "content": self._clean_text(message.get("content", "")),
+                "created_at": str(message.get("created_at", ""))[:40],
+                "attachments": self._clean_attachments(message.get("attachments", [])),
+            })
+        title = self._clean_text(item.get("title", "New chat"), self.TITLE_CHARS).strip() or "New chat"
+        return {
+            "id": item["id"],
+            "title": title,
+            "created_at": str(item.get("created_at", ""))[:40],
+            "updated_at": str(item.get("updated_at", ""))[:40],
+            "messages": messages,
+        }
+
+    def list_conversations(self):
+        with self._lock:
+            data = self._load()
+            cleaned = [self._clean_conversation(item) for item in data["conversations"]]
+            if cleaned != data["conversations"]:
+                self._save({"conversations": cleaned})
+            return [
+                {key: item[key] for key in ("id", "title", "created_at", "updated_at")}
+                | {"message_count": len(item["messages"])}
+                for item in reversed(cleaned)
+            ]
+
+    def create_conversation(self):
+        with self._lock:
+            data = self._load()
+            now = self._now()
+            conversation = {
+                "id": uuid.uuid4().hex,
+                "title": "New chat",
+                "created_at": now,
+                "updated_at": now,
+                "messages": [],
+            }
+            data["conversations"].append(conversation)
+            data["conversations"] = data["conversations"][-self.MAX_CONVERSATIONS:]
+            self._save(data)
+            return self._clean_conversation(conversation)
+
+    def ensure_default(self):
+        with self._lock:
+            data = self._load()
+            if data["conversations"]:
+                return data["conversations"][0]["id"]
+            return self.create_conversation()["id"]
+
+    def get_conversation(self, conversation_id):
+        with self._lock:
+            data = self._load()
+            item = next((entry for entry in data["conversations"] if entry["id"] == conversation_id), None)
+            return self._clean_conversation(item) if item else None
+
+    def import_legacy_history(self, conversation_id, legacy_messages):
+        with self._lock:
+            data = self._load()
+            item = next((entry for entry in data["conversations"] if entry["id"] == conversation_id), None)
+            if item is None or item.get("messages") or not isinstance(legacy_messages, list):
+                return False
+            messages = []
+            for message in legacy_messages[-self.MAX_MESSAGES:]:
+                if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
+                    continue
+                messages.append({
+                    "role": message["role"],
+                    "content": self._clean_text(message.get("content", "")),
+                    "created_at": str(message.get("created_at", ""))[:40],
+                    "attachments": [],
+                })
+            if not messages:
+                return False
+            item["messages"] = messages
+            first_user_message = next(
+                (message["content"] for message in messages if message["role"] == "user"),
+                "New chat",
+            )
+            item["title"] = self._clean_text(first_user_message, self.TITLE_CHARS).strip() or "New chat"
+            item["updated_at"] = messages[-1]["created_at"] or self._now()
+            self._save(data)
+            return True
+
+    def save_turn(self, conversation_id, user_message, assistant_message, attachments=None):
+        with self._lock:
+            data = self._load()
+            item = next((entry for entry in data["conversations"] if entry["id"] == conversation_id), None)
+            if item is None:
+                raise ValueError("Conversation does not exist.")
+            now = self._now()
+            user_content = self._clean_text(user_message)
+            item["messages"].extend((
+                {
+                    "role": "user", "content": user_content, "created_at": now,
+                    "attachments": self._clean_attachments(attachments),
+                },
+                {
+                    "role": "assistant", "content": self._clean_text(assistant_message),
+                    "created_at": now, "attachments": [],
+                },
+            ))
+            item["messages"] = item["messages"][-self.MAX_MESSAGES:]
+            if item.get("title") == "New chat" and user_content:
+                item["title"] = self._clean_text(user_content, self.TITLE_CHARS).strip() or "New chat"
+            item["updated_at"] = now
+            self._save(data)
+            return self._clean_conversation(item)
+
+    def delete_conversation(self, conversation_id):
+        with self._lock:
+            data = self._load()
+            remaining = [item for item in data["conversations"] if item["id"] != conversation_id]
+            if len(remaining) == len(data["conversations"]):
+                return False
+            self._save({"conversations": remaining})
+            return True
+
+    def clear_conversation(self, conversation_id):
+        with self._lock:
+            data = self._load()
+            item = next((entry for entry in data["conversations"] if entry["id"] == conversation_id), None)
+            if item is None:
+                return False
+            item["messages"] = []
+            item["title"] = "New chat"
+            item["updated_at"] = self._now()
+            self._save(data)
+            return True

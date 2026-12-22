@@ -2,97 +2,144 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SimplyVora Jarvis AI</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#0b1220">
+    <title>Jarvis-Vora · SimplyVora</title>
     <style>
+        :root { color-scheme: dark; --bg: #0b1220; --panel: #101827; --surface: #151f30; --line: #263247; --muted: #9ca8ba; --green: #8ee36b; }
         * { box-sizing: border-box; }
-        body { margin: 0; font-family: Arial, Helvetica, sans-serif; background: #0b1220; color: #f5f7fa; height: 100vh; overflow: hidden; }
-        .app { display: flex; height: 100vh; }
-        .sidebar { width: 250px; background: #101827; border-right: 1px solid #263247; padding: 24px 18px; display: flex; flex-direction: column; }
-        .brand { font-size: 22px; font-weight: 700; color: #8ee36b; }
-        .subtitle { color: #8e9aad; font-size: 13px; margin: 6px 0 28px; }
-        .status { background: #151f30; border: 1px solid #263247; border-radius: 12px; padding: 14px; font-size: 13px; color: #b8c2d1; line-height: 1.5; white-space: pre-line; }
-        .status strong { display: block; color: #8ee36b; margin-bottom: 8px; }
-        .features { margin-top: 20px; color: #9ca8ba; font-size: 13px; line-height: 1.9; }
-        .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-        .topbar { height: 70px; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; border-bottom: 1px solid #263247; background: #0e1625; }
-        .topbar-left { display: flex; align-items: center; }
-        .topbar-title { font-size: 18px; font-weight: 600; }
-        .online { margin-left: 12px; font-size: 12px; color: #8ee36b; background: #17301b; padding: 5px 9px; border-radius: 20px; }
-        .topbar-actions { display: flex; align-items: center; gap: 10px; }
-        #modeSelect { background: #151f30; color: #f5f7fa; border: 1px solid #334158; border-radius: 10px; padding: 8px 12px; }
-        #clearChatButton { background: transparent; color: #b8c2d1; border: 1px solid #334158; border-radius: 10px; padding: 8px 12px; cursor: pointer; }
-        #clearChatButton:hover { color: white; border-color: #8e9aad; }
-        #chat { flex: 1; overflow-y: auto; padding: 30px; }
-        .welcome { max-width: 750px; margin: 70px auto; text-align: center; }
-        .welcome-icon { font-size: 48px; margin-bottom: 15px; }
-        .welcome h1 { margin: 0 0 12px; font-size: 30px; }
-        .welcome p { color: #9ca8ba; line-height: 1.6; }
-        .message { max-width: 850px; margin: 0 auto 20px; display: flex; flex-direction: column; }
+        body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; background: var(--bg); color: #f5f7fa; height: 100vh; height: 100dvh; overflow: hidden; }
+        button, input, select { font: inherit; }
+        button { color: inherit; }
+        .app { display: flex; height: 100%; }
+        .sidebar { width: 290px; flex: 0 0 290px; background: var(--panel); border-right: 1px solid var(--line); padding: 20px 14px; display: flex; flex-direction: column; min-height: 0; }
+        .brand { display: flex; align-items: center; gap: 10px; padding: 2px 6px 16px; }
+        .brand-mark { width: 34px; height: 34px; border-radius: 12px; display: grid; place-items: center; color: #10200d; background: var(--green); font-weight: 800; }
+        .brand-name { font-size: 15px; font-weight: 700; }
+        .brand-subtitle { color: var(--muted); font-size: 11px; margin-top: 3px; }
+        .new-chat { width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid #3b4b64; background: #19263a; border-radius: 12px; padding: 11px; cursor: pointer; font-weight: 650; }
+        .new-chat:hover, .icon-button:hover, .clear-button:hover { border-color: var(--green); }
+        .thread-label { padding: 20px 8px 8px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+        .thread-list { overflow-y: auto; min-height: 0; flex: 1; }
+        .thread-item { display: flex; align-items: center; gap: 5px; margin: 3px 0; border-radius: 10px; }
+        .thread-item.active { background: #1b2b40; }
+        .thread-select { min-width: 0; flex: 1; border: 0; background: transparent; padding: 10px; text-align: left; color: #dce3ed; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .thread-delete { flex: 0 0 auto; border: 0; background: transparent; color: #8794a8; border-radius: 8px; width: 34px; height: 34px; cursor: pointer; }
+        .thread-delete:hover { color: #ff9a9a; background: #36222b; }
+        .status { background: #151f30; border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-top: 14px; font-size: 12px; color: #b8c2d1; line-height: 1.55; white-space: pre-line; }
+        .status strong { display: block; color: var(--green); margin-bottom: 5px; }
+        .main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+        .topbar { min-height: 66px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 22px; border-bottom: 1px solid var(--line); background: #0e1625; }
+        .topbar-left, .topbar-actions { display: flex; align-items: center; gap: 10px; min-width: 0; }
+        .topbar-title { font-size: 15px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .online { flex: 0 0 auto; font-size: 11px; color: var(--green); background: #17301b; padding: 5px 8px; border-radius: 20px; }
+        .icon-button, .clear-button { min-width: 38px; min-height: 38px; border: 1px solid #334158; border-radius: 10px; background: transparent; cursor: pointer; }
+        .icon-button[aria-pressed="true"] { border-color: var(--green); color: var(--green); }
+        #modeSelect { background: var(--surface); color: #f5f7fa; border: 1px solid #334158; border-radius: 10px; padding: 9px; max-width: 135px; }
+        .clear-button { color: #d2dae5; padding: 0 10px; font-size: 12px; }
+        #menuButton { display: none; }
+        #chat { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 28px 20px; scroll-behavior: smooth; }
+        .welcome { max-width: 720px; margin: min(12vh, 100px) auto; text-align: center; }
+        .welcome-icon { font-size: 42px; margin-bottom: 12px; }
+        .welcome h1 { margin: 0 0 10px; font-size: clamp(24px, 5vw, 32px); }
+        .welcome p { color: var(--muted); line-height: 1.6; }
+        .message { max-width: 850px; margin: 0 auto 18px; display: flex; flex-direction: column; }
         .message.user { align-items: flex-end; }
         .message.assistant { align-items: flex-start; }
-        .bubble { max-width: 78%; padding: 14px 17px; border-radius: 16px; line-height: 1.55; white-space: pre-wrap; word-wrap: break-word; }
-        .assistant .bubble { background: #151f30; border: 1px solid #263247; }
+        .bubble { max-width: min(78%, 720px); padding: 13px 16px; border-radius: 16px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+        .assistant .bubble { background: var(--surface); border: 1px solid var(--line); }
         .user .bubble { background: #276749; color: white; }
-        .meta { font-size: 11px; color: #657286; margin-top: 5px; padding: 0 6px; }
-        .composer { padding: 18px 28px 24px; border-top: 1px solid #263247; background: #0e1625; }
-        .input-area { max-width: 850px; margin: 0 auto; display: flex; gap: 10px; background: #151f30; border: 1px solid #334158; border-radius: 16px; padding: 8px; }
-        #messageInput { flex: 1; border: none; outline: none; background: transparent; color: white; font-size: 15px; padding: 12px; }
-        #sendButton { border: none; border-radius: 12px; padding: 0 20px; background: #8ee36b; color: #10200d; font-weight: 700; cursor: pointer; }
-        #sendButton:disabled { opacity: 0.5; cursor: not-allowed; }
-        .hint { max-width: 850px; margin: 9px auto 0; text-align: center; font-size: 11px; color: #657286; }
+        .meta { font-size: 11px; color: #77859a; margin-top: 5px; padding: 0 6px; }
+        .attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+        .attachment-badge { border: 1px solid #ffffff36; background: #0f2924aa; border-radius: 10px; padding: 7px 10px; font-size: 12px; max-width: 100%; overflow-wrap: anywhere; }
+        .attachment-image { display: block; max-width: min(320px, 100%); max-height: 280px; object-fit: contain; border-radius: 10px; background: #0b1220; margin-top: 8px; }
+        .attachment-caption { color: #e2e8f0; font-size: 11px; margin-top: 4px; }
+        .composer { padding: 12px 20px max(16px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: #0e1625; }
+        .input-area { max-width: 850px; margin: 0 auto; display: flex; align-items: center; gap: 6px; background: var(--surface); border: 1px solid #334158; border-radius: 16px; padding: 7px; }
+        #messageInput { flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: white; font-size: 16px; padding: 11px 8px; }
+        #sendButton { border: none; border-radius: 12px; min-height: 42px; padding: 0 17px; background: var(--green); color: #10200d; font-weight: 700; cursor: pointer; }
+        #sendButton:disabled, button:disabled { opacity: .5; cursor: not-allowed; }
+        .hint { max-width: 850px; margin: 8px auto 0; text-align: center; font-size: 11px; color: #77859a; }
         .typing { color: #8e9aad; font-style: italic; }
-        @media (max-width: 700px) {
-            .sidebar { display: none; }
-            #chat { padding: 18px; }
-            .composer { padding: 12px; }
+        .pending-files { max-width: 850px; margin: 0 auto 8px; display: flex; flex-wrap: wrap; gap: 7px; }
+        .pending-item { display: flex; align-items: center; gap: 7px; background: #19263a; border: 1px solid #334158; border-radius: 9px; padding: 5px 8px; font-size: 12px; }
+        .pending-item img { width: 30px; height: 30px; object-fit: cover; border-radius: 5px; }
+        .pending-remove { border: 0; background: transparent; color: #bdc7d6; cursor: pointer; }
+        #fileInput { display: none; }
+        .drawer-backdrop { display: none; }
+        @media (max-width: 760px) {
+            .sidebar { position: fixed; z-index: 20; inset: 0 auto 0 0; width: min(310px, 86vw); transform: translateX(-105%); transition: transform .2s ease; box-shadow: 16px 0 40px #0008; }
+            .sidebar.open { transform: translateX(0); }
+            .drawer-backdrop.open { display: block; position: fixed; z-index: 19; inset: 0; background: #0009; }
+            #menuButton { display: inline-grid; place-items: center; }
+            .topbar { min-height: 60px; padding: 0 10px; gap: 6px; }
+            .topbar-left, .topbar-actions { gap: 6px; }
+            .topbar-title { max-width: 30vw; font-size: 14px; }
+            .online { font-size: 10px; padding: 4px 6px; }
+            .icon-button, .clear-button { min-width: 36px; min-height: 36px; }
+            .clear-button { padding: 0 7px; font-size: 11px; }
+            #modeSelect { width: 39px; color: transparent; padding: 8px 4px; }
+            #modeSelect option { color: white; }
+            .online { display: none; }
+            #chat { padding: 18px 12px; }
             .bubble { max-width: 90%; }
-            .topbar { padding: 0 14px; }
+            .composer { padding: 9px 10px max(10px, env(safe-area-inset-bottom)); }
+            .input-area { gap: 3px; padding: 5px; }
+            #messageInput { padding: 10px 5px; }
+            #sendButton { padding: 0 12px; }
+            .hint { font-size: 10px; }
         }
+        @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; } }
     </style>
 </head>
 <body>
 <div class="app">
-    <aside class="sidebar">
-        <div class="brand">SimplyVora</div>
-        <div class="subtitle">JARVIS AI</div>
-        <div class="status" id="statusBox"><strong>● Connecting...</strong>Checking provider...</div>
-        <div class="features">
-            ✓ Auto / Manual Routing<br>
-            ✓ Groq + OpenRouter Backup<br>
-            ✓ SimplyVora SEO Mode<br>
-            ✓ Persistent Memory<br>
-            ✓ Web &amp; File Intelligence
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+    <aside class="sidebar" id="sidebar" aria-label="Conversations">
+        <div class="brand">
+            <div class="brand-mark" aria-hidden="true">J</div>
+            <div><div class="brand-name">SimplyVora</div><div class="brand-subtitle">Jarvis-Vora · Personal assistant</div></div>
         </div>
+        <button class="new-chat" id="newChatButton" type="button"><span aria-hidden="true">＋</span> New Chat</button>
+        <div class="thread-label">Saved conversations</div>
+        <div class="thread-list" id="threadList" role="list"></div>
+        <div class="status" id="statusBox" aria-live="polite"><strong>● Connecting...</strong>Checking my connection...</div>
     </aside>
     <main class="main">
         <header class="topbar">
             <div class="topbar-left">
-                <div class="topbar-title">SimplyVora Jarvis</div>
+                <button class="icon-button" id="menuButton" type="button" aria-label="Open conversations" aria-expanded="false">☰</button>
+                <div class="topbar-title" id="activeTitle">Jarvis-Vora</div>
                 <div class="online">ONLINE</div>
             </div>
             <div class="topbar-actions">
-                <button id="clearChatButton" type="button">Clear Chat</button>
-                <select id="modeSelect" title="Model Routing Mode">
-                    <option value="auto" selected>Auto (Smart)</option>
-                    <option value="fast">Fast Model</option>
-                    <option value="deep">Deep Reasoning</option>
+                <button class="icon-button" id="voiceToggle" type="button" aria-label="Turn voice replies on" aria-pressed="false" title="Voice replies">🔈</button>
+                <button class="icon-button" id="stopVoiceButton" type="button" aria-label="Stop speaking" title="Stop speaking" hidden>⏹</button>
+                <button class="clear-button" id="clearChatButton" type="button">Clear</button>
+                <select id="modeSelect" title="Reasoning mode" aria-label="Reasoning mode">
+                    <option value="auto" selected>Auto</option>
+                    <option value="fast">Fast</option>
+                    <option value="deep">Deep</option>
                 </select>
             </div>
         </header>
-        <section id="chat">
+        <section id="chat" aria-live="polite" aria-label="Conversation">
             <div class="welcome" id="welcome">
-                <div class="welcome-icon">🤖</div>
-                <h1>How can I help you?</h1>
-                <p>I'm SimplyVora Jarvis, tuned for SEO, keyword strategy, content planning, coding, and growing SimplyVora.com.</p>
+                <div class="welcome-icon" aria-hidden="true">✦</div>
+                <h1>How can I help?</h1>
+                <p>I’m Jarvis-Vora, SimplyVora’s personal assistant. Ask me to research, diagnose a website, inspect a file, or think through an idea.</p>
             </div>
         </section>
         <div class="composer">
+            <div class="pending-files" id="pendingFiles" aria-live="polite"></div>
             <div class="input-area">
-                <input id="messageInput" type="text" placeholder="Message Jarvis..." autocomplete="off">
-                <button id="sendButton">Send</button>
+                <button class="icon-button" id="attachButton" type="button" aria-label="Attach a file" title="Attach a file">📎</button>
+                <input id="fileInput" type="file" multiple accept=".txt,.md,.py,.js,.json,.html,.css,.csv,.png,.jpg,.jpeg,.webp">
+                <button class="icon-button" id="micButton" type="button" aria-label="Speak a message" title="Speak a message">🎙</button>
+                <input id="messageInput" type="text" placeholder="Message Jarvis-Vora..." autocomplete="off" enterkeyhint="send">
+                <button id="sendButton" type="button">Send</button>
             </div>
-            <div class="hint">Auto switches between fast and deep models based on your task • Press Enter to send</div>
+            <div class="hint">Attach text, code, or images · use your microphone to dictate · Enter to send</div>
         </div>
     </main>
 </div>
@@ -104,10 +151,28 @@
     const modeSelect = document.getElementById("modeSelect");
     const statusBox = document.getElementById("statusBox");
     const clearChatButton = document.getElementById("clearChatButton");
-    const HISTORY_STORAGE_KEY = "simplyvora.jarvis.chat.v1";
+    const activeTitle = document.getElementById("activeTitle");
+    const threadList = document.getElementById("threadList");
+    const sidebar = document.getElementById("sidebar");
+    const drawerBackdrop = document.getElementById("drawerBackdrop");
+    const menuButton = document.getElementById("menuButton");
+    const voiceToggle = document.getElementById("voiceToggle");
+    const stopVoiceButton = document.getElementById("stopVoiceButton");
+    const fileInput = document.getElementById("fileInput");
+    const pendingFiles = document.getElementById("pendingFiles");
+    const STORAGE_KEY = "simplyvora.jarvis.threads.v2";
+    let activeConversationId = null;
+    let conversations = [];
     let messages = [];
+    let pendingAttachments = [];
+    let voiceReplies = false;
+    let isSending = false;
+    try { voiceReplies = localStorage.getItem("simplyvora.jarvis.voice") === "on"; } catch (error) {
+        console.warn("Browser storage is unavailable; voice replies will remain off.");
+    }
+    let recognizing = null;
 
-    function sanitizeHistoryContent(value) {
+    function safeText(value, length = 6000) {
         return String(value || "")
             .replace(/\b([A-Z0-9_.-]*(?:API[_ -]?(?:KEY|TOKEN|SECRET)|ACCESS[_ -]?(?:KEY|TOKEN)|SESSION[_ -]?TOKEN|TOKEN|SECRET|PASSWORD|PASSWD|AUTHORIZATION|PRIVATE[_ -]?KEY|CLIENT[_ -]?SECRET)[A-Z0-9_.-]*)["']?\s*(?::|=|\bis\b)\s*(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=[REDACTED]")
             .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
@@ -115,170 +180,457 @@
             .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
             .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/gi, "[REDACTED PRIVATE KEY]")
             .replace(/([?&](?:access[_-]?token|api[_-]?(?:key|token)|client_secret|key|password|secret|token)=)[^&#\s]+/gi, "$1[REDACTED]")
-            .slice(0, 6000);
+            .slice(0, length);
     }
 
-    function persistLocalHistory() {
-        const safeMessages = messages.slice(-100).map(item => ({
-            role: item.role,
-            content: sanitizeHistoryContent(item.content),
-            created_at: item.created_at || new Date().toISOString()
-        }));
+    function cleanAttachments(items) {
+        return (Array.isArray(items) ? items : []).slice(0, 10).flatMap(item => {
+            if (!item || !/^[a-f0-9]{32}$/.test(String(item.id || ""))) return [];
+            return [{
+                id: item.id,
+                name: safeText(item.name || "attachment", 160),
+                kind: item.kind === "image" ? "image" : "file",
+                size_bytes: Math.max(0, Math.min(Number(item.size_bytes) || 0, 5000000)),
+                url: "/api/uploads/" + item.id,
+                width: Number(item.width) || undefined,
+                height: Number(item.height) || undefined,
+                format: safeText(item.format || "", 12)
+            }];
+        });
+    }
+
+    function formatBytes(value) {
+        const bytes = Math.max(0, Number(value) || 0);
+        return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+    }
+
+    function cacheCurrent() {
         try {
-            localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(safeMessages));
+            localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                active_id: activeConversationId,
+                conversations: conversations.slice(0, 30).map(item => ({
+                    id: item.id,
+                    title: safeText(item.title || "New chat", 80),
+                    updated_at: item.updated_at || "",
+                    message_count: Number(item.message_count) || 0
+                })),
+                messages: messages.slice(-100).map(item => ({
+                    role: item.role,
+                    content: safeText(item.content),
+                    created_at: item.created_at || new Date().toISOString(),
+                    attachments: cleanAttachments(item.attachments)
+                }))
+            }));
         } catch (error) {
-            // Browser storage can be disabled, while server history remains available.
+            // The server remains the durable copy if browser storage is unavailable.
         }
     }
 
+    function renderAttachmentList(container, attachments) {
+        const list = cleanAttachments(attachments);
+        if (!list.length) return;
+        const wrap = document.createElement("div");
+        wrap.className = "attachments";
+        list.forEach(item => {
+            const card = document.createElement("div");
+            if (item.kind === "image") {
+                const image = document.createElement("img");
+                image.className = "attachment-image";
+                image.src = item.url;
+                image.alt = item.name;
+                image.loading = "lazy";
+                card.appendChild(image);
+                const caption = document.createElement("div");
+                caption.className = "attachment-caption";
+                caption.textContent = `${item.name}${item.width && item.height ? ` · ${item.width} × ${item.height} · ${item.format}` : ""} · ${formatBytes(item.size_bytes)}`;
+                card.appendChild(caption);
+            } else {
+                card.className = "attachment-badge";
+                card.textContent = "📄 " + item.name;
+            }
+            wrap.appendChild(card);
+        });
+        container.appendChild(wrap);
+    }
+
     function renderMessage(item) {
-        const message = document.createElement("div");
+        const wrapper = document.createElement("div");
         const sender = item.role === "user" ? "user" : "assistant";
-        message.className = "message " + sender;
+        wrapper.className = "message " + sender;
         const bubble = document.createElement("div");
         bubble.className = "bubble";
-        bubble.textContent = item.content;
-        message.appendChild(bubble);
+        bubble.textContent = safeText(item.content);
+        renderAttachmentList(bubble, item.attachments);
+        wrapper.appendChild(bubble);
         let meta = null;
         if (sender === "assistant") {
             meta = document.createElement("div");
             meta.className = "meta";
             meta.textContent = item.meta || "";
-            message.appendChild(meta);
+            wrapper.appendChild(meta);
         }
-        chat.appendChild(message);
+        chat.appendChild(wrapper);
         chat.scrollTop = chat.scrollHeight;
         return { bubble, meta };
     }
 
-    function renderHistory(items) {
-        messages = (Array.isArray(items) ? items : [])
-            .filter(item => item && (item.role === "user" || item.role === "assistant"))
-            .slice(-100)
-            .map(item => ({
-                role: item.role,
-                content: sanitizeHistoryContent(item.content),
-                created_at: item.created_at || new Date().toISOString()
-            }));
+    function renderMessages(items) {
+        messages = (Array.isArray(items) ? items : []).filter(item =>
+            item && (item.role === "user" || item.role === "assistant")
+        ).slice(-100).map(item => ({
+            role: item.role,
+            content: safeText(item.content),
+            created_at: item.created_at || new Date().toISOString(),
+            attachments: cleanAttachments(item.attachments)
+        }));
         chat.replaceChildren();
         welcome.hidden = messages.length > 0;
         chat.appendChild(welcome);
         messages.forEach(renderMessage);
-        persistLocalHistory();
+        cacheCurrent();
     }
 
-    async function loadHistory() {
+    function renderThreads() {
+        threadList.replaceChildren();
+        conversations.forEach(item => {
+            const row = document.createElement("div");
+            row.className = "thread-item" + (item.id === activeConversationId ? " active" : "");
+            row.setAttribute("role", "listitem");
+            const select = document.createElement("button");
+            select.type = "button";
+            select.className = "thread-select";
+            select.textContent = safeText(item.title || "New chat", 80);
+            select.title = select.textContent;
+            select.addEventListener("click", () => selectConversation(item.id));
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "thread-delete";
+            remove.textContent = "×";
+            remove.setAttribute("aria-label", "Delete " + select.textContent);
+            select.disabled = isSending;
+            remove.disabled = isSending;
+            remove.addEventListener("click", event => {
+                event.stopPropagation();
+                deleteConversation(item.id);
+            });
+            row.append(select, remove);
+            threadList.appendChild(row);
+        });
+    }
+
+    function setActiveTitle(title) {
+        const text = safeText(title || "Jarvis-Vora", 80);
+        activeTitle.textContent = text === "New chat" ? "Jarvis-Vora" : text;
+    }
+
+    async function refreshThreads() {
+        const response = await fetch("/api/conversations", { cache: "no-store" });
+        if (!response.ok) throw new Error("Conversations could not be loaded.");
+        const data = await response.json();
+        conversations = Array.isArray(data.conversations) ? data.conversations : [];
+        renderThreads();
+        cacheCurrent();
+    }
+
+    async function selectConversation(id) {
+        if (!id || isSending) return;
+        if (activeConversationId) cacheCurrent();
+        activeConversationId = id;
+        closeDrawer();
         try {
-            const cached = JSON.parse(localStorage.getItem(HISTORY_STORAGE_KEY) || "[]");
-            if (Array.isArray(cached) && cached.length) renderHistory(cached);
-        } catch (error) {
-            // Ignore malformed or unavailable browser cache and recover from the server.
-        }
-        try {
-            const response = await fetch("/api/history", { cache: "no-store" });
-            if (!response.ok) throw new Error("History request failed");
+            const response = await fetch("/api/conversations/" + encodeURIComponent(id), { cache: "no-store" });
+            if (!response.ok) throw new Error("Conversation could not be loaded.");
             const data = await response.json();
-            renderHistory(data.messages || []);
+            activeConversationId = data.id;
+            setActiveTitle(data.title);
+            renderMessages(data.messages);
+            renderThreads();
         } catch (error) {
-            // Keep the local cache visible when the backend cannot be reached.
+            showStatus("● Offline", "I couldn’t load this saved conversation.");
         }
     }
 
-    function renderStatus(title, lines) {
-        statusBox.textContent = "";
+    async function createConversation() {
+        if (isSending) return;
+        try {
+            const response = await fetch("/api/conversations", { method: "POST" });
+            if (!response.ok) throw new Error("A new conversation could not be created.");
+            const data = await response.json();
+            await refreshThreads();
+            await selectConversation(data.id);
+            input.focus();
+        } catch (error) {
+            window.alert("I couldn’t start a new conversation. Please try again.");
+        }
+    }
+
+    async function deleteConversation(id) {
+        if (isSending) return;
+        const item = conversations.find(entry => entry.id === id);
+        if (!window.confirm(`Delete “${safeText(item?.title || "this conversation", 80)}”?`)) return;
+        try {
+            const response = await fetch("/api/conversations/" + encodeURIComponent(id), { method: "DELETE" });
+            if (!response.ok) throw new Error("Conversation could not be deleted.");
+            if (id === activeConversationId) {
+                activeConversationId = null;
+                messages = [];
+                renderMessages([]);
+            }
+            await refreshThreads();
+            if (!activeConversationId && conversations.length) await selectConversation(conversations[0].id);
+            else if (!activeConversationId) await createConversation();
+        } catch (error) {
+            window.alert("I couldn’t delete that conversation. Please try again.");
+        }
+    }
+
+    async function clearCurrentConversation() {
+        if (isSending || !activeConversationId || !window.confirm("Delete this conversation and start a fresh chat?")) return;
+        await deleteConversationWithoutConfirm(activeConversationId);
+    }
+
+    async function deleteConversationWithoutConfirm(id) {
+        clearChatButton.disabled = true;
+        try {
+            const response = await fetch("/api/conversations/" + encodeURIComponent(id), { method: "DELETE" });
+            if (!response.ok) throw new Error("Conversation could not be deleted.");
+            activeConversationId = null;
+            messages = [];
+            renderMessages([]);
+            await refreshThreads();
+            await createConversation();
+        } catch (error) {
+            window.alert("I couldn’t clear this conversation. Please try again.");
+        } finally {
+            clearChatButton.disabled = false;
+        }
+    }
+
+    function showStatus(title, text) {
+        statusBox.replaceChildren();
         const heading = document.createElement("strong");
         heading.textContent = title;
-        statusBox.appendChild(heading);
-        statusBox.appendChild(document.createTextNode(lines.join("\n")));
+        statusBox.append(heading, document.createTextNode(text));
     }
 
     async function loadStatus() {
         try {
-            const res = await fetch("/status", { cache: "no-store" });
-            const s = await res.json();
-            const lines = [
-                "Mode: " + String(s.mode || "Unknown"),
-                "Provider: " + String(s.provider || "Unknown"),
-                "Memories: " + String(s.memory_count ?? 0),
-                "Fast: " + String(s.model || "N/A"),
-                "Deep: " + String(s.deep_model || "N/A")
-            ];
-            if (s.fallback_enabled) lines.push("Backup: OpenRouter (" + String(s.fallback_model || "openrouter/free") + ")");
-            renderStatus("● System Online", lines);
+            const response = await fetch("/status", { cache: "no-store" });
+            if (!response.ok) throw new Error("Status unavailable.");
+            const status = await response.json();
+            showStatus("● System online", `${status.mode || "Local"} · ${status.memory_count || 0} saved memories`);
         } catch (error) {
-            renderStatus("● Offline", ["Could not reach server."]);
+            showStatus("● Connection unavailable", "I’ll reconnect when the server is available.");
         }
     }
 
-    function addMessage(text, sender, metaText = "", storeHistory = true) {
-        const role = sender === "user" ? "user" : "assistant";
-        const item = { role, content: text, created_at: new Date().toISOString(), meta: metaText };
-        welcome.hidden = true;
-        const elements = renderMessage(item);
-        if (storeHistory) {
-            messages.push(item);
-            persistLocalHistory();
-        }
-        return elements;
+    function speak(text) {
+        if (!voiceReplies || !("speechSynthesis" in window) || !text) return;
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = navigator.language || "en-US";
+        utterance.rate = 1;
+        utterance.onstart = () => { stopVoiceButton.hidden = false; };
+        utterance.onend = utterance.onerror = () => { stopVoiceButton.hidden = true; };
+        window.speechSynthesis.speak(utterance);
+    }
+
+    function syncVoiceButton() {
+        voiceToggle.setAttribute("aria-pressed", String(voiceReplies));
+        voiceToggle.setAttribute("aria-label", voiceReplies ? "Turn voice replies off" : "Turn voice replies on");
+        voiceToggle.textContent = voiceReplies ? "🔊" : "🔈";
     }
 
     async function sendMessage() {
-        const message = input.value.trim();
-        if (!message) return;
-        addMessage(message, "user");
+        if (isSending) return;
+        const text = input.value.trim();
+        if (!text && !pendingAttachments.length) return;
+        const message = text || "Please inspect my uploaded attachments.";
+        const attachments = pendingAttachments.slice();
+        pendingAttachments = [];
+        renderPending();
+        const userItem = { role: "user", content: text, created_at: new Date().toISOString(), attachments };
+        messages.push(userItem);
+        welcome.hidden = true;
+        renderMessage(userItem);
+        cacheCurrent();
         input.value = "";
         input.disabled = true;
         sendButton.disabled = true;
         clearChatButton.disabled = true;
-        const { bubble, meta } = addMessage("Jarvis is thinking...", "assistant", "", false);
+        isSending = true;
+        renderThreads();
+        const { bubble, meta } = renderMessage({ role: "assistant", content: "I’m taking a look…", created_at: new Date().toISOString() });
         bubble.classList.add("typing");
         try {
             const response = await fetch("/chat", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ message, mode: modeSelect.value })
+                body: JSON.stringify({
+                    message,
+                    mode: modeSelect.value,
+                    conversation_id: activeConversationId,
+                    attachments: attachments.map(item => ({ id: item.id }))
+                })
             });
             const data = await response.json();
+            if (!response.ok) throw new Error(data.response || "Message could not be sent.");
+            activeConversationId = data.conversation_id || activeConversationId;
             bubble.classList.remove("typing");
-            bubble.textContent = data.response || "Jarvis returned an unexpected response.";
-            if (meta && data.provider && data.model && data.model !== "None") {
-                meta.textContent = `${data.provider} · ${data.model}`;
-            }
+            bubble.textContent = safeText(data.response || "I didn’t get a response.");
+            if (meta && data.provider && data.model && data.model !== "None") meta.textContent = `${data.provider} · ${data.model}`;
             messages.push({ role: "assistant", content: bubble.textContent, created_at: new Date().toISOString() });
-            persistLocalHistory();
+            cacheCurrent();
+            speak(bubble.textContent);
+            await refreshThreads();
         } catch (error) {
             bubble.classList.remove("typing");
-            bubble.textContent = "I couldn't connect to Jarvis. Please make sure the server is running.";
+            bubble.textContent = error.message || "I couldn’t connect. Please try again.";
             messages.push({ role: "assistant", content: bubble.textContent, created_at: new Date().toISOString() });
-            persistLocalHistory();
+            cacheCurrent();
         } finally {
             input.disabled = false;
             sendButton.disabled = false;
             clearChatButton.disabled = false;
+            isSending = false;
+            renderThreads();
             input.focus();
         }
     }
 
+    function renderPending() {
+        pendingFiles.replaceChildren();
+        pendingAttachments.forEach((item, index) => {
+            const row = document.createElement("div");
+            row.className = "pending-item";
+            if (item.kind === "image") {
+                const image = document.createElement("img");
+                image.src = item.url;
+                image.alt = "";
+                row.appendChild(image);
+            }
+            const name = document.createElement("span");
+            name.textContent = safeText(item.name, 120);
+            const remove = document.createElement("button");
+            remove.className = "pending-remove";
+            remove.type = "button";
+            remove.textContent = "×";
+            remove.setAttribute("aria-label", "Remove " + name.textContent);
+            remove.addEventListener("click", () => {
+                pendingAttachments.splice(index, 1);
+                renderPending();
+            });
+            row.append(name, remove);
+            pendingFiles.appendChild(row);
+        });
+    }
+
+    async function uploadFiles(fileList) {
+        for (const file of Array.from(fileList)) {
+            const form = new FormData();
+            form.append("file", file);
+            try {
+                const response = await fetch("/api/upload", { method: "POST", body: form });
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || "Upload failed.");
+                pendingAttachments.push(cleanAttachments([data])[0]);
+                renderPending();
+            } catch (error) {
+                window.alert(`${file.name}: ${error.message}`);
+            }
+        }
+        fileInput.value = "";
+    }
+
+    function openDrawer() {
+        sidebar.classList.add("open");
+        drawerBackdrop.classList.add("open");
+        menuButton.setAttribute("aria-expanded", "true");
+    }
+
+    function closeDrawer() {
+        sidebar.classList.remove("open");
+        drawerBackdrop.classList.remove("open");
+        menuButton.setAttribute("aria-expanded", "false");
+    }
+
+    async function initConversations() {
+        let cache = null;
+        try {
+            cache = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+            if (cache && Array.isArray(cache.messages)) {
+                activeConversationId = cache.active_id || null;
+                messages = cache.messages;
+                conversations = Array.isArray(cache.conversations) ? cache.conversations : [];
+                renderThreads();
+                renderMessages(messages);
+            }
+        } catch (error) {
+            try { localStorage.removeItem(STORAGE_KEY); } catch (storageError) {
+                console.warn("Could not clear the invalid browser cache.");
+            }
+        }
+        try {
+            await refreshThreads();
+            if (activeConversationId && conversations.some(item => item.id === activeConversationId)) {
+                await selectConversation(activeConversationId);
+            } else if (conversations.length) {
+                await selectConversation(conversations[0].id);
+            } else {
+                await createConversation();
+            }
+        } catch (error) {
+            showStatus("● Offline", "Your cached conversation will stay visible until I reconnect.");
+        }
+    }
+
+    document.getElementById("newChatButton").addEventListener("click", createConversation);
+    clearChatButton.addEventListener("click", clearCurrentConversation);
     sendButton.addEventListener("click", sendMessage);
     input.addEventListener("keydown", event => {
-        if (event.key === "Enter") sendMessage();
+        if (event.key === "Enter" && !event.isComposing) sendMessage();
     });
-    clearChatButton.addEventListener("click", async () => {
-        if (!window.confirm("Clear all saved chat messages?")) return;
-        clearChatButton.disabled = true;
-        try {
-            const response = await fetch("/api/history/clear", { method: "POST" });
-            if (!response.ok) throw new Error("History could not be cleared");
-            renderHistory([]);
-        } catch (error) {
-            window.alert("Jarvis couldn't clear the saved chat history. Please try again.");
-        } finally {
-            clearChatButton.disabled = false;
+    document.getElementById("attachButton").addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => uploadFiles(fileInput.files));
+    voiceToggle.addEventListener("click", () => {
+        voiceReplies = !voiceReplies;
+        try { localStorage.setItem("simplyvora.jarvis.voice", voiceReplies ? "on" : "off"); } catch (error) {
+            console.warn("Could not save the voice preference.");
         }
+        if (!voiceReplies && "speechSynthesis" in window) window.speechSynthesis.cancel();
+        syncVoiceButton();
     });
+    stopVoiceButton.addEventListener("click", () => {
+        if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+        stopVoiceButton.hidden = true;
+    });
+    document.getElementById("micButton").addEventListener("click", () => {
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) {
+            window.alert("Voice input isn’t available in this browser. You can type your message instead.");
+            return;
+        }
+        if (recognizing) {
+            recognizing.stop();
+            recognizing = null;
+            return;
+        }
+        recognizing = new SpeechRecognition();
+        recognizing.lang = navigator.language || "en-US";
+        recognizing.interimResults = true;
+        recognizing.onresult = event => {
+            input.value = Array.from(event.results).map(result => result[0].transcript).join(" ");
+        };
+        recognizing.onerror = () => { recognizing = null; };
+        recognizing.onend = () => { recognizing = null; input.focus(); };
+        recognizing.start();
+    });
+    menuButton.addEventListener("click", () => sidebar.classList.contains("open") ? closeDrawer() : openDrawer());
+    drawerBackdrop.addEventListener("click", closeDrawer);
+    document.addEventListener("keydown", event => { if (event.key === "Escape") closeDrawer(); });
+    syncVoiceButton();
     loadStatus();
-    loadHistory();
-    input.focus();
+    initConversations();
 </script>
 </body>
 </html>

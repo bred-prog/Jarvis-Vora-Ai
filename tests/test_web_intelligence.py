@@ -146,3 +146,7 @@ def test_response_size_is_bounded(monkeypatch):
     result = web.fetch_page("https://example.com/")
     assert result["success"] is False
     assert "size limit" in result["error"]
+
+
+def test_http_timeout_allows_slow_reads():
+    assert WebIntelligence.TIMEOUT == (5, 15)

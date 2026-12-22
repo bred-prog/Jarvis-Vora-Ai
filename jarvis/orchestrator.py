@@ -73,7 +73,10 @@ class JarvisOrchestrator:
             "knowledge": self.knowledge if route == "knowledge_query" else {},
         }
         if route == "greeting":
-            response = "Hello! I’m Jarvis, ready to help with SimplyVora, research, files, and code."
+            response = (
+                "Hi, I’m Jarvis-Vora, SimplyVora’s personal assistant. I’m here and ready to help "
+                "with your ideas, research, files, or code—what would you like to work on?"
+            )
         elif route == "memory_save":
             response = self._save_memory(message)
         elif route == "memory_recall":
@@ -441,32 +444,34 @@ class JarvisOrchestrator:
     @staticmethod
     def _format_status(status):
         tools = status["tools"]
+        memory_count = status["memory_count"]
+        memory_label = "entry" if memory_count == 1 else "entries"
         return (
-            f"Jarvis is online — active mode: {status['mode']}.\n"
-            f"API configuration: GROQ_API_KEY {'configured' if status['groq_api_key_configured'] else 'not configured'}; "
-            f"OPENROUTER_API_KEY {'configured' if status['openrouter_api_key_configured'] else 'not configured'}.\n\n"
-            "Active modules:\n"
-            f"- Memory Engine: {status['memory_count']} saved entries; saves and recalls your preferences and facts.\n"
-            f"- Knowledge Base: {'loaded' if status['knowledge_base_loaded'] else 'not loaded'} "
-            f"({status['knowledge_base_sections']} sections); answers from SimplyVora's local reference data.\n"
-            f"- Web Intelligence: {'available' if tools['web_intelligence'] else 'unavailable'}; "
-            "researches sources and diagnoses public URLs with concrete fixes.\n"
-            f"- Coding Intelligence: {'available' if tools['coding_intelligence'] else 'unavailable'}; "
-            "checks Python, JSON, and HTML syntax plus common issues.\n"
-            f"- File Intelligence: {'available' if tools['file_intelligence'] else 'unavailable'}; "
-            "reads and searches supported files in the project.\n\n"
-            "Try: “Remember that I prefer weekly planning.”; “What do you remember?”; "
-            "“Diagnose https://simplyvora.com”; “Check this code: ```python\ndef run():\n    return 1\n```”; "
-            "or “Read the file README.md”."
+            f"I’m Jarvis-Vora, SimplyVora’s assistant, and I’m online in {status['mode']} mode. "
+            f"My reasoning keys are { 'ready' if status['groq_api_key_configured'] or status['openrouter_api_key_configured'] else 'not configured' } "
+            f"(Groq: {'ready' if status['groq_api_key_configured'] else 'off'}; "
+            f"OpenRouter: {'ready' if status['openrouter_api_key_configured'] else 'off'}). "
+            f"I have {memory_count} saved memory {memory_label}"
+            + (
+                f" and my SimplyVora knowledge base is loaded with {status['knowledge_base_sections']} sections. "
+                if status["knowledge_base_loaded"]
+                else ", and my local knowledge base is not loaded. "
+            )
+            + f"My Memory Engine recalls and saves your preferences; my Knowledge Base grounds answers in SimplyVora’s reference material. "
+            + f"Web Intelligence {'can research public sources and diagnose sites with practical fixes' if tools['web_intelligence'] else 'is currently unavailable'}; "
+            + f"Coding Intelligence {'checks code and explains likely issues' if tools['coding_intelligence'] else 'is currently unavailable'}; "
+            + f"File Intelligence {'reads and inspects supported uploads' if tools['file_intelligence'] else 'is currently unavailable'}. "
+            + "You can ask me to remember a preference, diagnose https://simplyvora.com, check a code snippet, "
+            + "or attach a document or image for a closer look. What shall we tackle?"
         )
 
     @staticmethod
     def _general_response(message):
         return (
-            "I can help with SimplyVora using my local knowledge and memory, "
-            "inspect public URLs, search the web, read supported project files, "
-            "and check code for syntax and common issues. Tell me the outcome "
-            "you want, or include a URL, filename, or fenced code snippet."
+            "I’m Jarvis-Vora, SimplyVora’s personal assistant. I can draw on my local "
+            "knowledge and memory, research or diagnose public websites, inspect supported "
+            "files, and check code for syntax issues. Tell me what you’re trying to do, "
+            "or attach a file or include a URL or code snippet, and I’ll help you work through it."
         )
 
     def explain_plan(self, message):

@@ -18,10 +18,19 @@ python -m jarvis.server
 Open `http://localhost:5000`. API keys are optional; add them to `.env` to
 enable deeper LLM reasoning.
 
-Chat history is stored separately in `jarvis/memory/chat_history.json` (up to
-100 messages), mirrored in browser storage, and redacted for common credential
-formats. `GET /api/history` loads the server copy; `POST /api/history/clear`
-clears it.
+Conversations are stored separately in the gitignored
+`jarvis/memory/conversations.json` file, bounded to 30 threads and 100 messages
+per thread, with common credential formats redacted. The browser caches the
+active thread in local storage. Use **New Chat** to start a thread and the
+sidebar controls to revisit or delete saved conversations. The legacy
+`GET /api/history` and `POST /api/history/clear` endpoints remain available.
+Threads are available through `GET/POST /api/conversations` and
+`GET/DELETE /api/conversations/<id>`.
+
+The chat supports browser speech recognition and speech synthesis where the
+device provides them. Attachments are limited to 5 MB and supported text/code
+and image formats through `POST /api/upload`; temporary uploads live outside
+the repository and expire after 24 hours.
 
 ## Deploy on Railway or Render
 

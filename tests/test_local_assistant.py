@@ -1,5 +1,9 @@
+from io import BytesIO
+import struct
+import zlib
+
 from jarvis.coding_intelligence import CodingIntelligence
-from jarvis.memory_engine import JarvisChatHistory, JarvisMemory
+from jarvis.memory_engine import JarvisChatHistory, JarvisConversations, JarvisMemory
 from jarvis.orchestrator import JarvisOrchestrator
 from jarvis.server import app
 from jarvis.tool_router import JarvisToolRouter
@@ -33,20 +37,21 @@ def test_local_mode_greeting_status_memory_and_knowledge(tmp_path):
 
     status = assistant.execute("Are you online?")
     assert status["route"] == "system_status"
-    assert "active mode: Local Autonomous" in status["local_response"]
-    assert "Memory Engine: 1 saved entries" in status["local_response"]
+    assert "I’m Jarvis-Vora" in status["local_response"]
+    assert "online in Local Autonomous mode" in status["local_response"]
+    assert "1 saved memory entry" in status["local_response"]
     for module in (
         "Memory Engine", "Knowledge Base", "Web Intelligence",
-        "Coding Intelligence", "File Intelligence", "Try:",
-        "GROQ_API_KEY not configured", "OPENROUTER_API_KEY not configured",
+        "Coding Intelligence", "File Intelligence", "Groq: off", "OpenRouter: off",
+        "diagnose https://simplyvora.com",
     ):
         assert module in status["local_response"]
     hybrid_status = assistant.execute(
         "status", hybrid=True, groq_configured=True, openrouter_configured=False
     )["local_response"]
-    assert "active mode: Hybrid LLM" in hybrid_status
-    assert "GROQ_API_KEY configured" in hybrid_status
-    assert "OPENROUTER_API_KEY not configured" in hybrid_status
+    assert "online in Hybrid LLM mode" in hybrid_status
+    assert "Groq: ready" in hybrid_status
+    assert "OpenRouter: off" in hybrid_status
 
     recall = assistant.execute("What do you remember?")
     assert recall["route"] == "memory_recall"
@@ -131,10 +136,11 @@ def test_provider_routing_escalates_complex_tasks(monkeypatch):
 def test_hybrid_chat_passes_local_knowledge_to_fast_model(monkeypatch, tmp_path):
     import jarvis.server as server
 
-    captured = {}
+    server, _store = isolate_conversations(monkeypatch, tmp_path)
+    captured = []
     monkeypatch.setattr(server, "GROQ_API_KEY", "test-key")
     monkeypatch.setattr(server, "OPENROUTER_API_KEY", "")
-    monkeypatch.setattr(server, "chat_history", JarvisChatHistory(str(tmp_path / "chat-history.json")))
+    conversation_id = server.conversations.create_conversation()["id"]
 
     class Response:
         status_code = 200
@@ -150,20 +156,28 @@ def test_hybrid_chat_passes_local_knowledge_to_fast_model(monkeypatch, tmp_path)
             }
 
     def fake_post(url, headers, json, timeout):
-        captured.update(json)
+        captured.append(json)
         return Response()
 
     monkeypatch.setattr(server.requests, "post", fake_post)
-    response = app.test_client().post(
+    client = app.test_client()
+    response = client.post(
         "/chat",
-        json={"message": "What is SimplyVora?", "mode": "auto"},
+        json={"message": "What is SimplyVora?", "mode": "auto", "conversation_id": conversation_id},
+    )
+    follow_up = client.post(
+        "/chat",
+        json={"message": "Tell me more about it.", "mode": "auto", "conversation_id": conversation_id},
     )
     assert response.status_code == 200
+    assert follow_up.status_code == 200
     assert response.json["mode"] == "Hybrid LLM"
-    assert captured["model"] == server.GROQ_FAST_MODEL
-    context = captured["messages"][0]["content"]
+    assert captured[0]["model"] == server.GROQ_FAST_MODEL
+    context = captured[0]["messages"][0]["content"]
     assert "local_result" in context
     assert "SimplyVora is" in context
+    assert {"role": "user", "content": "What is SimplyVora?"} in captured[1]["messages"]
+    assert {"role": "assistant", "content": "SimplyVora is a practical lifestyle resource."} in captured[1]["messages"]
 
 
 def test_json_and_html_syntax_checks():
@@ -218,6 +232,41 @@ def test_chat_history_redacts_secrets_and_obeys_cap(tmp_path):
     assert "demo-secret" not in raw_history
 
 
+def test_conversation_storage_redacts_secrets(tmp_path):
+    store = JarvisConversations(str(tmp_path / "conversations.json"))
+    conversation = store.create_conversation()
+    store.save_turn(
+        conversation["id"],
+        "GROQ_API_KEY=thread-sentinel",
+        "Authorization: Bearer tiny",
+        attachments=[{
+            "id": "a" * 32,
+            "name": "OPENROUTER_API_KEY=filename-secret.txt",
+            "kind": "file",
+            "size_bytes": 4,
+        }],
+    )
+    saved_file = (tmp_path / "conversations.json").read_text(encoding="utf-8")
+    assert "thread-sentinel" not in saved_file
+    assert "Bearer tiny" not in saved_file
+    assert "filename-secret" not in saved_file
+    assert "[REDACTED]" in store.get_conversation(conversation["id"])["messages"][0]["attachments"][0]["name"]
+
+
+def test_conversation_store_migrates_legacy_history_once(tmp_path):
+    store = JarvisConversations(str(tmp_path / "conversations.json"))
+    conversation = store.create_conversation()
+    legacy = [
+        {"role": "user", "content": "Please review my site", "created_at": "2026-01-01T00:00:00Z"},
+        {"role": "assistant", "content": "I can help with that.", "created_at": "2026-01-01T00:00:01Z"},
+    ]
+    assert store.import_legacy_history(conversation["id"], legacy) is True
+    assert store.import_legacy_history(conversation["id"], []) is False
+    migrated = store.get_conversation(conversation["id"])
+    assert migrated["title"] == "Please review my site"
+    assert len(migrated["messages"]) == 2
+
+
 def test_history_api_persists_and_clears_chat(monkeypatch, tmp_path):
     import jarvis.server as server
 
@@ -246,3 +295,117 @@ def test_history_api_persists_and_clears_chat(monkeypatch, tmp_path):
     assert cleared.status_code == 200
     assert cleared.json["success"] is True
     assert client.get("/api/history").json == {"count": 0, "messages": []}
+
+
+def isolate_conversations(monkeypatch, tmp_path):
+    import jarvis.server as server
+
+    store = JarvisConversations(str(tmp_path / "conversations.json"))
+    monkeypatch.setattr(server, "conversations", store)
+    monkeypatch.setattr(server, "DEFAULT_CONVERSATION_ID", store.ensure_default())
+    monkeypatch.setattr(server, "chat_history", JarvisChatHistory(str(tmp_path / "chat-history.json")))
+    monkeypatch.setattr(server, "memory", JarvisMemory(str(tmp_path / "memories.json")))
+    monkeypatch.setattr(server.orchestrator, "memory", server.memory)
+    monkeypatch.setattr(server, "GROQ_API_KEY", "")
+    monkeypatch.setattr(server, "OPENROUTER_API_KEY", "")
+    return server, store
+
+
+def test_conversation_threads_create_title_load_and_delete(monkeypatch, tmp_path):
+    server, _store = isolate_conversations(monkeypatch, tmp_path)
+    client = app.test_client()
+
+    created = client.post("/api/conversations")
+    assert created.status_code == 201
+    conversation_id = created.json["id"]
+    response = client.post(
+        "/chat",
+        json={"message": "Help me plan my week", "conversation_id": conversation_id},
+    )
+    assert response.status_code == 200
+    loaded = client.get(f"/api/conversations/{conversation_id}")
+    assert loaded.status_code == 200
+    assert loaded.json["title"] == "Help me plan my week"
+    assert [item["role"] for item in loaded.json["messages"]] == ["user", "assistant"]
+    listed = client.get("/api/conversations")
+    assert listed.json["conversations"][0]["id"] == conversation_id
+    assert client.delete(f"/api/conversations/{conversation_id}").json["success"] is True
+    assert client.get(f"/api/conversations/{conversation_id}").status_code == 404
+
+
+def test_upload_validates_files_inspects_code_and_serves_image(monkeypatch, tmp_path):
+    _server, _store = isolate_conversations(monkeypatch, tmp_path)
+    client = app.test_client()
+
+    unsupported = client.post(
+        "/api/upload",
+        data={"file": (BytesIO(b"no"), "payload.exe")},
+        content_type="multipart/form-data",
+    )
+    assert unsupported.status_code == 415
+    invalid_image = client.post(
+        "/api/upload",
+        data={"file": (BytesIO(b"not an image"), "photo.png")},
+        content_type="multipart/form-data",
+    )
+    assert invalid_image.status_code == 400
+
+    code = client.post(
+        "/api/upload",
+        data={"file": (BytesIO(b"def greet(:\n    return 'hi'\n"), "sample.py")},
+        content_type="multipart/form-data",
+    )
+    assert code.status_code == 201
+    conversation_id = client.post("/api/conversations").json["id"]
+    response = client.post("/chat", json={
+        "message": "",
+        "conversation_id": conversation_id,
+        "attachments": [{"id": code.json["id"]}],
+    })
+    assert response.status_code == 200
+    assert "Syntax check failed" in response.json["response"]
+    saved = client.get(f"/api/conversations/{conversation_id}").json
+    assert saved["messages"][0]["attachments"][0]["name"] == "sample.py"
+
+    def png_chunk(kind, payload):
+        crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+    header = struct.pack(">IIBBBBB", 8, 6, 8, 6, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", header)
+        + png_chunk(b"IDAT", zlib.compress(b"\x00" + b"\x00" * 32))
+        + png_chunk(b"IEND", b"")
+    )
+    image = client.post(
+        "/api/upload",
+        data={"file": (BytesIO(png), "photo.png")},
+        content_type="multipart/form-data",
+    )
+    assert image.status_code == 201
+    assert (image.json["width"], image.json["height"], image.json["format"]) == (8, 6, "PNG")
+    served = client.get(image.json["url"])
+    assert served.status_code == 200
+    assert served.headers["X-Content-Type-Options"] == "nosniff"
+    image_response = client.post("/chat", json={
+        "message": "",
+        "conversation_id": conversation_id,
+        "attachments": [{"id": image.json["id"]}],
+    })
+    assert "Full visual analysis becomes available" in image_response.json["response"]
+    thread = client.get(f"/api/conversations/{conversation_id}").json
+    assert thread["messages"][-2]["attachments"][0]["kind"] == "image"
+
+
+def test_uploaded_file_size_limit(monkeypatch):
+    import jarvis.server as server
+
+    client = app.test_client()
+    monkeypatch.setattr(server, "UPLOAD_MAX_BYTES", 8)
+    response = client.post(
+        "/api/upload",
+        data={"file": (BytesIO(b"123456789"), "notes.txt")},
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 413

@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 jarvis/memory/chat_history.json
 jarvis/memory/chat_history.json.tmp
+jarvis/memory/conversations.json
+jarvis/memory/conversations.json.tmp
