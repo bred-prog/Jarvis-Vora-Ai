@@ -352,7 +352,7 @@ class WebIntelligence:
             if checked >= self.MAX_LINK_CHECKS:
                 break
             checked += 1
-            link_result = self._get_limited(link["url"], max_bytes=2048)
+            link_result = self._get_limited(link["url"], max_bytes=131072)
             if not link_result.get("success") or link_result.get("status_code", 0) >= 400:
                 broken_links.append({
                     "url": link["url"],

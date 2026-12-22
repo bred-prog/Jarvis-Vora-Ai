@@ -49,12 +49,14 @@ config = load_json_file(CONFIG_PATH, {
 })
 knowledge = load_json_file(KNOWLEDGE_PATH, {})
 
-MEMORY_PATH = BASE_DIR / "memory" / "memories.json"
-CHAT_HISTORY_PATH = BASE_DIR / "memory" / "chat_history.json"
-CONVERSATIONS_PATH = BASE_DIR / "memory" / "conversations.json"
-USERS_PATH = BASE_DIR / "memory" / "users.json"
-UPGRADE_PROPOSALS_PATH = BASE_DIR / "memory" / "upgrade_proposals.json"
-UPLOAD_DIR = Path(tempfile.gettempdir()) / "jarvis-vora-uploads"
+DATA_DIR = Path(os.getenv("JARVIS_DATA_DIR") or os.getenv("DATA_DIR") or ("/data" if Path("/data").is_dir() else str(BASE_DIR / "memory")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+MEMORY_PATH = DATA_DIR / "memories.json"
+CHAT_HISTORY_PATH = DATA_DIR / "chat_history.json"
+CONVERSATIONS_PATH = DATA_DIR / "conversations.json"
+USERS_PATH = DATA_DIR / "users.json"
+UPGRADE_PROPOSALS_PATH = DATA_DIR / "upgrade_proposals.json"
+UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_MAX_BYTES = 5 * 1024 * 1024
 UPLOAD_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 UPLOAD_MAX_FILES = 100
@@ -145,7 +147,7 @@ def user_conversation_or_default(user):
 def scoped_memory(user):
     if user.get("role") == "owner":
         return memory
-    path = BASE_DIR / "memory" / "user_memories" / f"{user['id']}.json"
+    path = DATA_DIR / "user_memories" / f"{user['id']}.json"
     return JarvisMemory(str(path))
 
 
@@ -1016,6 +1018,57 @@ def get_uploaded_file(upload_id):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = "private, no-store"
     return response
+
+
+
+
+@app.route("/api/transcribe", methods=["POST"])
+def api_transcribe():
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return jsonify({"ok": False, "error": "GROQ_API_KEY is not configured."}), 503
+    audio_file = request.files.get("audio") or request.files.get("file")
+    if not audio_file or not audio_file.filename:
+        return jsonify({"ok": False, "error": "No audio file uploaded."}), 400
+    try:
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            files={"file": (audio_file.filename, audio_file.read(), audio_file.mimetype or "audio/webm")},
+            data={"model": os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")},
+            timeout=30,
+        )
+        if not resp.ok:
+            return jsonify({"ok": False, "error": f"Transcription failed ({resp.status_code})."}), 502
+        return jsonify({"ok": True, "text": (resp.json().get("text") or "").strip()})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Transcription error: {exc}"}), 500
+
+
+@app.route("/api/tts", methods=["POST"])
+def api_tts():
+    import asyncio
+    from io import BytesIO
+    import edge_tts
+    payload = request.get_json(silent=True) or {}
+    text = (payload.get("text") or "").strip()
+    if not text:
+        return jsonify({"ok": False, "error": "No text provided."}), 400
+    voice = (payload.get("voice") or os.getenv("JARVIS_TTS_VOICE", "en-US-AriaNeural")).strip()
+    text = text[:1500]
+    try:
+        async def _synth():
+            comm = edge_tts.Communicate(text, voice)
+            buf = BytesIO()
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio":
+                    buf.write(chunk["data"])
+            return buf.getvalue()
+        audio_bytes = asyncio.run(_synth())
+        from flask import Response
+        return Response(audio_bytes, mimetype="audio/mpeg")
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"TTS error: {exc}"}), 500
 
 
 @app.route("/chat", methods=["POST"])

@@ -436,26 +436,26 @@
             }
         });
         const readButton = action("Read response aloud", ICONS.read, () => {
-            if (!("speechSynthesis" in window)) {
-                showToast("Speech playback isn’t available in this browser.");
+            if (readingMessageId === item.id) {
+                stopPlayback();
                 return;
             }
-            if (readingMessageId === item.id && window.speechSynthesis.speaking) {
-                window.speechSynthesis.cancel();
-                readingMessageId = null;
-                readButton.classList.remove("selected");
-                return;
-            }
-            window.speechSynthesis.cancel();
+            stopPlayback();
+            unlockAudio();
             readingMessageId = item.id;
+            activeReadButton = readButton;
             readButton.classList.add("selected");
-            const utterance = new SpeechSynthesisUtterance(item.content);
-            utterance.lang = navigator.language || "en-US";
-            utterance.onend = utterance.onerror = () => {
-                readingMessageId = null;
-                readButton.classList.remove("selected");
-            };
-            window.speechSynthesis.speak(utterance);
+            playNeuralVoice(item.content, {
+                onStart: () => { stopVoiceButton.hidden = false; },
+                onEnd: () => {
+                    stopVoiceButton.hidden = true;
+                    if (activeReadButton === readButton) {
+                        readButton.classList.remove("selected");
+                        activeReadButton = null;
+                        readingMessageId = null;
+                    }
+                }
+            });
         });
         const up = action("Helpful", ICONS.up, () => updateFeedback(item, "up", up));
         up.classList.toggle("selected", item.feedback === "up");
@@ -682,21 +682,142 @@
         }
     }
 
+    const SILENT_WAV = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+    let activeAudio = null;
+    let activeAudioUrl = null;
+    let activeReadButton = null;
+    let audioRequestId = 0;
+    let mediaRecorder = null;
+    let mediaStream = null;
+    let mediaChunks = [];
+    let callMaxTimer = null;
+    let callAudioCtx = null;
+    let callVadFrame = null;
+    let dictating = false;
+
+    function ensureAudioElement() {
+        if (!activeAudio) {
+            activeAudio = new Audio();
+            activeAudio.preload = "auto";
+        }
+        return activeAudio;
+    }
+
+    function unlockAudio() {
+        const audio = ensureAudioElement();
+        try {
+            if (!audio.dataset.unlocked) {
+                audio.src = SILENT_WAV;
+                audio.play().catch(() => {});
+                audio.dataset.unlocked = "1";
+            }
+        } catch (e) {}
+    }
+
+    function cleanTextForSpeech(text) {
+        return String(text || "")
+            .replace(/```[\s\S]*?```/g, " Code block omitted. ")
+            .replace(/`([^`]+)`/g, "$1")
+            .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+            .replace(/^[|#*\->\s]+/gm, "")
+            .replace(/\|/g, ", ")
+            .replace(/[*_~#]/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+    }
+
+    function stopPlayback() {
+        audioRequestId += 1;
+        if (activeAudio) {
+            activeAudio.onended = null;
+            activeAudio.onerror = null;
+            try { activeAudio.pause(); } catch (e) {}
+            activeAudio.removeAttribute("src");
+        }
+        if (activeAudioUrl) {
+            URL.revokeObjectURL(activeAudioUrl);
+            activeAudioUrl = null;
+        }
+        if ("speechSynthesis" in window) {
+            try { window.speechSynthesis.cancel(); } catch (e) {}
+        }
+        if (activeReadButton) {
+            activeReadButton.classList.remove("selected");
+            activeReadButton = null;
+            readingMessageId = null;
+        }
+        stopVoiceButton.hidden = true;
+    }
+
+    function fallbackSpeak(text, onStart, onEnd) {
+        if (!("speechSynthesis" in window)) {
+            onEnd && onEnd();
+            return;
+        }
+        try {
+            window.speechSynthesis.cancel();
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.lang = navigator.language || "en-US";
+            utterance.rate = 1;
+            utterance.onstart = () => { onStart && onStart(); };
+            utterance.onend = utterance.onerror = () => { onEnd && onEnd(); };
+            window.speechSynthesis.speak(utterance);
+        } catch (e) {
+            onEnd && onEnd();
+        }
+    }
+
+    async function playNeuralVoice(rawText, callbacks = {}) {
+        const { onStart, onEnd } = callbacks;
+        const text = cleanTextForSpeech(rawText).slice(0, 1500);
+        if (!text) {
+            onEnd && onEnd();
+            return;
+        }
+        const reqId = ++audioRequestId;
+        try {
+            const resp = await fetch("/api/tts", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ text })
+            });
+            if (reqId !== audioRequestId) return;
+            if (!resp.ok) throw new Error(`TTS HTTP ${resp.status}`);
+            const blob = await resp.blob();
+            if (reqId !== audioRequestId) return;
+            const audio = ensureAudioElement();
+            if (activeAudioUrl) URL.revokeObjectURL(activeAudioUrl);
+            activeAudioUrl = URL.createObjectURL(blob);
+            audio.src = activeAudioUrl;
+            audio.onended = audio.onerror = () => {
+                if (reqId !== audioRequestId) return;
+                if (activeAudioUrl) {
+                    URL.revokeObjectURL(activeAudioUrl);
+                    activeAudioUrl = null;
+                }
+                onEnd && onEnd();
+            };
+            onStart && onStart();
+            await audio.play();
+        } catch (err) {
+            if (reqId !== audioRequestId) return;
+            fallbackSpeak(text, onStart, onEnd);
+        }
+    }
+
     function speak(text) {
-        if ((!voiceReplies && !callMode) || !("speechSynthesis" in window) || !text) return;
-        window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.lang = navigator.language || "en-US";
-        utterance.rate = 1;
-        utterance.onstart = () => {
-            stopVoiceButton.hidden = false;
-            if (callMode) callStatus.textContent = "Speaking…";
-        };
-        utterance.onend = utterance.onerror = () => {
-            stopVoiceButton.hidden = true;
-            if (callMode) startCallRecognition();
-        };
-        window.speechSynthesis.speak(utterance);
+        if ((!voiceReplies && !callMode) || !text) return;
+        stopPlayback();
+        playNeuralVoice(text, {
+            onStart: () => {
+                stopVoiceButton.hidden = false;
+                if (callMode) callStatus.textContent = "Speaking…";
+            },
+            onEnd: () => {
+                stopVoiceButton.hidden = true;
+                if (callMode) setTimeout(startCallRecognition, 250);
+            }
+        });
     }
 
     function syncVoiceButton() {
@@ -783,88 +904,241 @@
             : '<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.4 19.4 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L8 10a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.5c.9.3 1.9.6 2.9.7a2 2 0 0 1 1.7 2z"/>';
     }
 
-    function speechRecognition() {
-        return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+    function getRecorderConfig() {
+        if (typeof MediaRecorder === "undefined") return { options: {}, ext: "webm" };
+        const candidates = [
+            ["audio/webm;codecs=opus", "webm"],
+            ["audio/webm", "webm"],
+            ["audio/mp4", "m4a"],
+            ["audio/ogg;codecs=opus", "ogg"]
+        ];
+        for (const [mime, ext] of candidates) {
+            if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(mime)) {
+                return { options: { mimeType: mime }, ext };
+            }
+        }
+        return { options: {}, ext: "webm" };
     }
 
-    function startDictation() {
-        const SpeechRecognition = speechRecognition();
-        if (!SpeechRecognition) {
-            showToast("Voice dictation isn’t supported here. You can type instead.");
-            return;
+    function stopRecordingResources() {
+        if (callMaxTimer) {
+            clearTimeout(callMaxTimer);
+            callMaxTimer = null;
         }
-        if (recognizing) {
-            recognizing.stop();
-            recognizing = null;
-            document.getElementById("micButton").classList.remove("recording");
-            voiceStatus.textContent = "";
-            return;
+        if (callVadFrame) {
+            cancelAnimationFrame(callVadFrame);
+            callVadFrame = null;
         }
-        recognizing = new SpeechRecognition();
-        recognizing.lang = navigator.language || "en-US";
-        recognizing.interimResults = true;
-        recognizing.continuous = false;
-        document.getElementById("micButton").classList.add("recording");
-        voiceStatus.textContent = "Recording… tap to stop";
-        recognizing.onresult = event => {
-            input.value = Array.from(event.results).map(result => result[0].transcript).join(" ");
-            input.dispatchEvent(new Event("input"));
-        };
-        recognizing.onerror = () => {
-            recognizing = null;
-            document.getElementById("micButton").classList.remove("recording");
-            voiceStatus.textContent = "";
-        };
-        recognizing.onend = () => {
-            recognizing = null;
-            document.getElementById("micButton").classList.remove("recording");
-            voiceStatus.textContent = "";
-            input.focus();
-        };
-        recognizing.start();
+        if (callAudioCtx) {
+            callAudioCtx.close().catch(() => {});
+            callAudioCtx = null;
+        }
+        if (mediaStream) {
+            mediaStream.getTracks().forEach(t => t.stop());
+            mediaStream = null;
+        }
     }
 
-    function startCallRecognition() {
+    function stopActiveRecorder(discard = false) {
+        if (mediaRecorder) {
+            if (discard) {
+                mediaRecorder.onstop = null;
+                mediaRecorder.ondataavailable = null;
+            }
+            try {
+                if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
+            } catch (e) {}
+            if (discard) mediaRecorder = null;
+        }
+        if (discard) {
+            stopRecordingResources();
+            mediaChunks = [];
+            dictating = false;
+            document.getElementById("micButton").classList.remove("recording");
+            voiceStatus.textContent = "";
+        }
+    }
+
+    async function transcribeBlob(blob, ext) {
+        if (!blob || blob.size < 200) return "";
+        const form = new FormData();
+        form.append("audio", blob, `recording.${ext}`);
+        const resp = await fetch("/api/transcribe", { method: "POST", body: form });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) {
+            throw new Error(data.error || `Transcription failed (${resp.status})`);
+        }
+        return (data.text || "").trim();
+    }
+
+    async function startDictation() {
+        if (dictating && mediaRecorder) {
+            voiceStatus.textContent = "Finishing recording…";
+            stopActiveRecorder(false);
+            return;
+        }
+        if (callMode && mediaRecorder) {
+            stopActiveRecorder(false);
+            return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+            showToast("Audio recording isn’t supported in this browser.");
+            return;
+        }
+        const micBtn = document.getElementById("micButton");
+        try {
+            stopPlayback();
+            mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const { options, ext } = getRecorderConfig();
+            mediaChunks = [];
+            mediaRecorder = new MediaRecorder(mediaStream, options);
+            dictating = true;
+            micBtn.classList.add("recording");
+            voiceStatus.textContent = "Recording… tap mic to stop & transcribe";
+            mediaRecorder.ondataavailable = e => {
+                if (e.data && e.data.size > 0) mediaChunks.push(e.data);
+            };
+            mediaRecorder.onstop = async () => {
+                const chunks = mediaChunks.slice();
+                const mime = (mediaRecorder && mediaRecorder.mimeType) || options.mimeType || "audio/webm";
+                mediaChunks = [];
+                mediaRecorder = null;
+                dictating = false;
+                micBtn.classList.remove("recording");
+                stopRecordingResources();
+                voiceStatus.textContent = "Transcribing…";
+                try {
+                    const text = await transcribeBlob(new Blob(chunks, { type: mime }), ext);
+                    if (text) {
+                        input.value = input.value.trim() ? `${input.value.trim()} ${text}` : text;
+                        input.dispatchEvent(new Event("input"));
+                        input.focus();
+                    } else {
+                        showToast("No speech detected. Try again.");
+                    }
+                } catch (err) {
+                    showToast(err.message || "Could not transcribe audio.");
+                } finally {
+                    voiceStatus.textContent = "";
+                }
+            };
+            mediaRecorder.start(250);
+        } catch (err) {
+            dictating = false;
+            micBtn.classList.remove("recording");
+            stopRecordingResources();
+            voiceStatus.textContent = "";
+            showToast("Microphone permission denied or unavailable.");
+        }
+    }
+
+    async function startCallRecognition() {
         if (!callMode) return;
-        const SpeechRecognition = speechRecognition();
-        if (!SpeechRecognition) {
-            callStatus.textContent = "Voice calls aren’t supported in this browser.";
+        stopActiveRecorder(true);
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+            callStatus.textContent = "Microphone recording isn’t available here.";
             endCallMode();
             return;
         }
-        if (recognizing) {
-            try { recognizing.stop(); } catch (error) {}
-        }
-        recognizing = new SpeechRecognition();
-        recognizing.lang = navigator.language || "en-US";
-        recognizing.interimResults = false;
-        recognizing.continuous = false;
-        callStatus.textContent = "Listening…";
-        recognizing.onresult = event => {
-            const transcript = Array.from(event.results).map(result => result[0].transcript).join(" ").trim();
-            if (!transcript) return;
-            input.value = transcript;
-            callStatus.textContent = "Thinking…";
-            sendMessage();
-        };
-        recognizing.onerror = event => {
-            if (event.error !== "no-speech" && callMode) showToast("I couldn’t hear that. Try again.");
-        };
-        recognizing.onend = () => {
-            recognizing = null;
-            if (callMode && callStatus.textContent === "Listening…") {
-                setTimeout(startCallRecognition, 250);
+        try {
+            mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (!callMode) {
+                stopRecordingResources();
+                return;
             }
-        };
-        recognizing.start();
+            const { options, ext } = getRecorderConfig();
+            mediaChunks = [];
+            mediaRecorder = new MediaRecorder(mediaStream, options);
+            callStatus.textContent = "Listening…";
+            let heardSpeech = false;
+            let silenceSince = 0;
+
+            mediaRecorder.ondataavailable = e => {
+                if (e.data && e.data.size > 0) mediaChunks.push(e.data);
+            };
+            mediaRecorder.onstop = async () => {
+                const chunks = mediaChunks.slice();
+                const mime = (mediaRecorder && mediaRecorder.mimeType) || options.mimeType || "audio/webm";
+                mediaChunks = [];
+                mediaRecorder = null;
+                stopRecordingResources();
+                if (!callMode) return;
+                callStatus.textContent = "Transcribing…";
+                try {
+                    const transcript = await transcribeBlob(new Blob(chunks, { type: mime }), ext);
+                    if (!callMode) return;
+                    if (!transcript) {
+                        callStatus.textContent = "Listening…";
+                        setTimeout(startCallRecognition, 300);
+                        return;
+                    }
+                    input.value = transcript;
+                    callStatus.textContent = "Thinking…";
+                    sendMessage();
+                } catch (err) {
+                    if (!callMode) return;
+                    showToast(err.message || "I couldn’t transcribe that.");
+                    setTimeout(startCallRecognition, 1000);
+                }
+            };
+
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (AudioCtx) {
+                    callAudioCtx = new AudioCtx();
+                    if (callAudioCtx.state === "suspended") callAudioCtx.resume().catch(() => {});
+                    const source = callAudioCtx.createMediaStreamSource(mediaStream);
+                    const analyser = callAudioCtx.createAnalyser();
+                    analyser.fftSize = 512;
+                    source.connect(analyser);
+                    const data = new Uint8Array(analyser.fftSize);
+                    const checkVolume = () => {
+                        if (!callMode || !mediaRecorder || mediaRecorder.state !== "recording") return;
+                        analyser.getByteTimeDomainData(data);
+                        let sum = 0;
+                        for (let i = 0; i < data.length; i++) {
+                            const v = (data[i] - 128) / 128;
+                            sum += v * v;
+                        }
+                        const rms = Math.sqrt(sum / data.length);
+                        if (rms > 0.035) {
+                            heardSpeech = true;
+                            silenceSince = 0;
+                        } else if (heardSpeech && rms <= 0.025) {
+                            if (!silenceSince) silenceSince = Date.now();
+                            else if (Date.now() - silenceSince > 1400) {
+                                stopActiveRecorder(false);
+                                return;
+                            }
+                        }
+                        callVadFrame = requestAnimationFrame(checkVolume);
+                    };
+                    callVadFrame = requestAnimationFrame(checkVolume);
+                }
+            } catch (e) {}
+
+            callMaxTimer = setTimeout(() => {
+                if (callMode && mediaRecorder && mediaRecorder.state === "recording") {
+                    stopActiveRecorder(false);
+                }
+            }, 20000);
+
+            mediaRecorder.start(250);
+        } catch (err) {
+            stopRecordingResources();
+            showToast("Microphone permission denied. Allow mic access in Settings.");
+            endCallMode();
+        }
     }
 
     function startCallMode() {
         if (callMode) return;
-        if (!speechRecognition() || !("speechSynthesis" in window)) {
-            showToast("Voice Call needs browser speech recognition and speech playback. Try tap-to-record instead.");
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+            showToast("Voice Call needs microphone access in this browser.");
             return;
         }
+        stopPlayback();
+        unlockAudio();
         callMode = true;
         callBanner.classList.add("active");
         startCallRecognition();
@@ -873,12 +1147,8 @@
     function endCallMode() {
         callMode = false;
         callBanner.classList.remove("active");
-        if (recognizing) {
-            try { recognizing.stop(); } catch (error) {}
-            recognizing = null;
-        }
-        if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-        stopVoiceButton.hidden = true;
+        stopActiveRecorder(true);
+        stopPlayback();
     }
 
     function renderIntegrations(items) {
@@ -1183,10 +1453,7 @@
         if (!voiceReplies && "speechSynthesis" in window) window.speechSynthesis.cancel();
         syncVoiceButton();
     });
-    stopVoiceButton.addEventListener("click", () => {
-        if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-        stopVoiceButton.hidden = true;
-    });
+    stopVoiceButton.addEventListener("click", () => { stopPlayback(); });
     document.getElementById("micButton").addEventListener("click", startDictation);
     document.getElementById("callModeButton").addEventListener("click", startCallMode);
     document.getElementById("endCallButton").addEventListener("click", endCallMode);
