@@ -110,7 +110,9 @@ class FileIntelligence:
         pattern = "**/*" if recursive else "*"
         files = []
         for item in path.glob(pattern):
-            if item.is_file() and item.suffix.lower() in self.SUPPORTED_EXTENSIONS:
+            if any(part.startswith(".") or part in {"__pycache__", "node_modules"} for part in item.relative_to(path).parts):
+                continue
+            if not item.is_symlink() and item.is_file() and item.suffix.lower() in self.SUPPORTED_EXTENSIONS:
                 files.append({
                     "name": item.name,
                     "path": str(item.resolve()),

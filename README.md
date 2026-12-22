@@ -2,6 +2,8 @@
 
 A Flask-based personal AI assistant with provider fallback, persistent memory,
 web research, file intelligence, coding intelligence, and SimplyVora SEO routing.
+It works in **Local Autonomous Mode** without API keys and upgrades to Hybrid
+LLM mode when Groq or OpenRouter credentials are configured.
 
 ## Setup
 
@@ -13,11 +15,12 @@ cp .env.example .env
 python -m jarvis.server
 ```
 
-Add API keys to `.env`, then open `http://localhost:5000`.
+Open `http://localhost:5000`. API keys are optional; add them to `.env` to
+enable deeper LLM reasoning.
 
-## Deploy on Render
+## Deploy on Railway or Render
 
-Create a **Web Service** from this repository and use the included `Procfile`.
-Set `GROQ_API_KEY` and/or `OPENROUTER_API_KEY` in the Render environment
-settings; never commit a real `.env` file or API key. Render supplies `PORT`
-automatically.
+Create a web service from this repository and use the included `Procfile`.
+Set `GROQ_API_KEY` and/or `OPENROUTER_API_KEY` in the platform's environment
+settings; they are optional. Never commit a real `.env` file or API key. The
+platform supplies `PORT` automatically.

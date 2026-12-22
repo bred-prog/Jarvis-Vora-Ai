@@ -1,4 +1,38 @@
+import ast
+import json
+import re
+from html.parser import HTMLParser
 from pathlib import Path
+
+
+class _HTMLValidator(HTMLParser):
+    VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    }
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.issues = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.VOID_TAGS:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag in self.stack:
+            while self.stack and self.stack[-1] != tag:
+                opened = self.stack.pop()
+                self.issues.append(f"Opening <{opened}> is missing a closing tag.")
+            if self.stack:
+                self.stack.pop()
+        else:
+            self.issues.append(f"Closing </{tag}> has no matching opening tag.")
+
+    def finish(self):
+        for tag in reversed(self.stack):
+            self.issues.append(f"Opening <{tag}> is missing a closing tag.")
 
 
 class CodingIntelligence:
@@ -20,6 +54,14 @@ class CodingIntelligence:
             extension = Path(filename).suffix.lower()
             if extension in self.LANGUAGE_EXTENSIONS:
                 return self.LANGUAGE_EXTENSIONS[extension]
+            language_names = {
+                "python": "Python", "py": "Python",
+                "javascript": "JavaScript", "js": "JavaScript",
+                "typescript": "TypeScript", "ts": "TypeScript",
+                "html": "HTML", "json": "JSON", "css": "CSS",
+            }
+            if filename.lower() in language_names:
+                return language_names[filename.lower()]
         if code:
             code_lower = code.lower()
             if "def " in code_lower:
@@ -37,6 +79,9 @@ class CodingIntelligence:
             return {"success": False, "error": "No code was provided."}
         language = self.detect_language(filename=filename, code=code)
         lines = code.splitlines()
+        syntax = self._syntax_check(code, language)
+        issues = self._detect_common_issues(code, language)
+        issues.extend(syntax["issues"])
         return {
             "success": True,
             "language": language,
@@ -44,8 +89,52 @@ class CodingIntelligence:
             "line_count": len(lines),
             "character_count": len(code),
             "has_comments": self._has_comments(code, language),
-            "possible_issues": self._detect_common_issues(code, language),
+            "syntax_valid": syntax["valid"],
+            "syntax_error": syntax.get("error"),
+            "possible_issues": issues,
+            "suggestions": syntax["suggestions"],
         }
+
+    def _syntax_check(self, code, language):
+        result = {"valid": True, "issues": [], "suggestions": []}
+        try:
+            if language == "Python":
+                ast.parse(code)
+            elif language == "JSON":
+                json.loads(code)
+            elif language == "HTML":
+                parser = _HTMLValidator()
+                parser.feed(code)
+                parser.close()
+                parser.finish()
+                result["issues"].extend(parser.issues)
+                if parser.issues:
+                    result["valid"] = False
+                    result["error"] = parser.issues[0]
+                    result["suggestions"].append(
+                        "Balance the HTML tags; close each non-void element in nesting order."
+                    )
+            elif language in {"JavaScript", "TypeScript"}:
+                if re.search(r"\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*;", code):
+                    result["issues"].append("A variable declaration has no initializer value.")
+                    result["suggestions"].append("Add a value after '=' or remove the assignment.")
+                if code.count("{") != code.count("}"):
+                    result["issues"].append("Opening and closing brace counts do not match.")
+                    result["suggestions"].append("Match every opening brace with a closing brace.")
+        except (SyntaxError, json.JSONDecodeError) as exc:
+            result["valid"] = False
+            result["error"] = str(exc)
+            location = f"line {exc.lineno}" if getattr(exc, "lineno", None) else "the reported location"
+            result["issues"].append(f"{language} syntax error at {location}: {exc.msg if hasattr(exc, 'msg') else exc}")
+            if language == "Python":
+                result["suggestions"].append(
+                    "Inspect the indicated line for indentation, a missing colon, unmatched delimiters, or a misspelled construct."
+                )
+            elif language == "JSON":
+                result["suggestions"].append(
+                    "Check double-quoted keys and strings, commas between values, and trailing commas."
+                )
+        return result
 
     def explain_code(self, code, filename=None):
         analysis = self.analyze_code(code, filename=filename)
@@ -62,11 +151,23 @@ class CodingIntelligence:
         analysis = self.analyze_code(code, filename=filename)
         if not analysis["success"]:
             return analysis
+        if error_message:
+            analysis["possible_issues"].append(
+                f"Reported error: {error_message.strip()}"
+            )
+            analysis["suggestions"].append(
+                "Use the traceback or error location to identify the first failing operation, then test the smallest correction."
+            )
         return {
             "success": True, "task": "debug_code",
             "language": analysis["language"], "filename": filename,
             "code": code, "error_message": error_message,
             "analysis": analysis,
+            "diagnosis": (
+                analysis.get("syntax_error")
+                or (analysis["possible_issues"][0] if analysis["possible_issues"] else "No static syntax or common-pattern issues detected.")
+            ),
+            "suggested_fixes": analysis["suggestions"],
             "debugging_guidance": self._debugging_guidance(analysis["language"]),
         }
 
@@ -82,6 +183,7 @@ class CodingIntelligence:
                 "Readability", "Maintainability", "Error handling", "Security",
                 "Performance", "Code organization", "Best practices",
             ],
+            "suggested_fixes": analysis["suggestions"],
         }
 
     def plan_project(self, project_description):

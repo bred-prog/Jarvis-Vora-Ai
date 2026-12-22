@@ -110,7 +110,13 @@
         try {
             const res = await fetch("/status", { cache: "no-store" });
             const s = await res.json();
-            const lines = [String(s.provider || "Unknown"), "Fast: " + String(s.model || "N/A"), "Deep: " + String(s.deep_model || "N/A")];
+            const lines = [
+                "Mode: " + String(s.mode || "Unknown"),
+                "Provider: " + String(s.provider || "Unknown"),
+                "Memories: " + String(s.memory_count ?? 0),
+                "Fast: " + String(s.model || "N/A"),
+                "Deep: " + String(s.deep_model || "N/A")
+            ];
             if (s.fallback_enabled) lines.push("Backup: OpenRouter (" + String(s.fallback_model || "openrouter/free") + ")");
             renderStatus("● System Online", lines);
         } catch (error) {
