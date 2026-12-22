@@ -845,26 +845,17 @@
         clearChatButton.disabled = true;
         isSending = true;
         renderThreads();
-        const { bubble, meta } = renderMessage({ role: "assistant", content: "I’m taking a look…", created_at: new Date().toISOString() });
+        const { bubble, meta } = renderMessage({ role: "assistant", content: "I\u2019m taking a look\u2026", created_at: new Date().toISOString() });
         bubble.classList.add("typing");
-        try {
-            const response = await fetch("/chat", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    message,
-                    mode: modeSelect.value,
-                    conversation_id: activeConversationId,
-                    attachments: attachments.map(item => ({ id: item.id }))
-                })
-            });
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.response || "Message could not be sent.");
+
+        const finalizeAssistant = async data => {
             activeConversationId = data.conversation_id || activeConversationId;
             modePill.textContent = data.mode === "Hybrid LLM" ? "HYBRID" : "LOCAL";
             bubble.classList.remove("typing");
-            bubble.textContent = safeText(data.response || "I didn’t get a response.");
-            if (meta && data.provider && data.model && data.model !== "None") meta.textContent = `${data.provider} · ${data.model}`;
+            bubble.textContent = safeText(data.response || "I didn\u2019t get a response.");
+            if (meta && data.provider && data.model && data.model !== "None") {
+                meta.textContent = `${data.provider} \u00b7 ${data.model}`;
+            }
             const assistantMessage = {
                 id: data.message_id || (crypto.randomUUID?.() || String(Date.now()) + Math.random()),
                 role: "assistant",
@@ -878,9 +869,90 @@
             cacheCurrent();
             speak(bubble.textContent);
             await refreshThreads();
+        };
+
+        try {
+            const payload = JSON.stringify({
+                message,
+                mode: modeSelect.value,
+                conversation_id: activeConversationId,
+                attachments: attachments.map(item => ({ id: item.id }))
+            });
+            let response = await fetch("/chat/stream", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+                body: payload
+            });
+            if (response.status === 404) {
+                response = await fetch("/chat", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: payload
+                });
+            }
+            const contentType = (response.headers.get("content-type") || "").toLowerCase();
+            if (!response.ok || !contentType.includes("text/event-stream") || !response.body) {
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.response || "Message could not be sent.");
+                await finalizeAssistant(data);
+            } else {
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = "";
+                let streamedText = "";
+                let finalData = null;
+                let streamError = "";
+
+                const processBlock = block => {
+                    let eventName = "message";
+                    const dataLines = [];
+                    for (const line of block.split(/\r?\n/)) {
+                        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+                        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+                    }
+                    if (!dataLines.length) return;
+                    let evt;
+                    try { evt = JSON.parse(dataLines.join("\n")); } catch (err) { return; }
+                    if (eventName === "status" && !streamedText) {
+                        bubble.textContent = evt.text || "Thinking\u2026";
+                    } else if (eventName === "meta") {
+                        modePill.textContent = "HYBRID";
+                        if (meta && evt.provider && evt.model) meta.textContent = `${evt.provider} \u00b7 ${evt.model}`;
+                    } else if (eventName === "delta" && evt.text) {
+                        if (!streamedText) bubble.classList.remove("typing");
+                        streamedText += evt.text;
+                        bubble.textContent = safeText(streamedText);
+                        bubble.scrollIntoView({ block: "end" });
+                    } else if (eventName === "done") {
+                        finalData = evt;
+                    } else if (eventName === "error") {
+                        streamError = evt.response || "Streaming failed unexpectedly.";
+                    }
+                };
+
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+                    const parts = buffer.split(/\r?\n\r?\n/);
+                    buffer = parts.pop() || "";
+                    for (const part of parts) {
+                        if (part.trim()) processBlock(part);
+                    }
+                }
+                if (buffer.trim()) processBlock(buffer);
+
+                if (finalData) {
+                    await finalizeAssistant(finalData);
+                } else if (streamedText) {
+                    await finalizeAssistant({ response: streamedText, mode: "Hybrid LLM" });
+                } else {
+                    throw new Error(streamError || "I didn\u2019t get a response.");
+                }
+            }
         } catch (error) {
             bubble.classList.remove("typing");
-            bubble.textContent = error.message || "I couldn’t connect. Please try again.";
+            bubble.textContent = error.message || "I couldn\u2019t connect. Please try again.";
             messages.push({ role: "assistant", content: bubble.textContent, created_at: new Date().toISOString() });
             cacheCurrent();
         } finally {

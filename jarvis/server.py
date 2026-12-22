@@ -103,6 +103,8 @@ orchestrator = JarvisOrchestrator(
     project_root=PROJECT_ROOT,
 )
 
+from flask import Response as _FlaskResponse, stream_with_context as _stream_with_context
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = UPLOAD_MAX_BYTES + 64 * 1024
 pending_authorization = None
@@ -363,20 +365,54 @@ DEEP_KEYWORDS = (
 )
 
 
-def select_provider_chain(user_message, route="general", mode="auto"):
+def _is_deep_request(user_message, route="general", mode="auto"):
     mode = (mode or "auto").lower().strip()
-    lower = user_message.lower()
-    needs_deep = mode == "deep" or (
+    lower = (user_message or "").lower()
+    return mode == "deep" or (
         mode == "auto"
         and (
             route in (
                 "web_research", "url_diagnosis", "code_analysis",
                 "seo", "content", "website",
             )
-            or len(user_message) > 220
+            or len(user_message or "") > 220
             or any(keyword in lower for keyword in DEEP_KEYWORDS)
         )
     )
+
+
+def _apply_reasoning_options(payload, provider, model, is_deep):
+    if provider == "Groq" and "gpt-oss" in str(model or "").lower():
+        effort = (
+            os.getenv("JARVIS_GROQ_DEEP_EFFORT", "high")
+            if is_deep
+            else os.getenv("JARVIS_GROQ_FAST_EFFORT", "low")
+        ).strip().lower()
+        if effort in {"low", "medium", "high"}:
+            payload["reasoning_effort"] = effort
+        payload["include_reasoning"] = False
+    return payload
+
+
+def _build_chat_messages(system_prompt, user_message, conversation_history=None):
+    msgs = [{"role": "system", "content": system_prompt}]
+    for item in (conversation_history or [])[-20:]:
+        if (
+            isinstance(item, dict)
+            and item.get("role") in {"user", "assistant"}
+            and isinstance(item.get("content"), str)
+        ):
+            msgs.append({"role": item["role"], "content": item["content"]})
+    msgs.append({"role": "user", "content": user_message})
+    return msgs
+
+
+def _sse_event(event, data):
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def select_provider_chain(user_message, route="general", mode="auto"):
+    needs_deep = _is_deep_request(user_message, route=route, mode=mode)
     chain = []
     if needs_deep:
         if GROQ_API_KEY:
@@ -456,6 +492,7 @@ def ask_ai(user_message, extra_context="", route="general", mode="auto", convers
             ],
             "temperature": 0.25,
         }
+        _apply_reasoning_options(payload, provider, model, _is_deep_request(user_message, route=route, mode=mode))
         remaining = deadline - time.monotonic()
         if remaining <= 4.0:
             msg = f"{provider}/{model}: skipped (total deadline reached)"
@@ -501,6 +538,103 @@ def ask_ai(user_message, extra_context="", route="general", mode="auto", convers
             errors.append(msg)
     return {"text": "All configured AI providers failed:\n- " + "\n- ".join(errors), "provider": "Error", "model": "None"}
 
+
+
+def ask_ai_stream(user_message, extra_context="", route="general", mode="auto", conversation_history=None, memory_store=None):
+    import time
+    chain = select_provider_chain(user_message, route=route, mode=mode)
+    if not chain:
+        yield ("done", {"text": extra_context, "provider": "None", "model": "None"})
+        return
+    is_deep = _is_deep_request(user_message, route=route, mode=mode)
+    system_prompt = build_system_prompt(user_message, extra_context, memory_store)
+    messages = _build_chat_messages(system_prompt, user_message, conversation_history)
+    total_timeout = float(os.getenv("JARVIS_LLM_TOTAL_TIMEOUT", "75"))
+    attempt_read_timeout = float(os.getenv("JARVIS_LLM_ATTEMPT_TIMEOUT", "40"))
+    deadline = time.monotonic() + total_timeout
+    errors = []
+
+    for provider, url, api_key, model in chain:
+        remaining = deadline - time.monotonic()
+        if remaining <= 4.0:
+            msg = f"{provider}/{model}: skipped (total deadline reached)"
+            app.logger.warning("LLM stream skipped: %s", msg)
+            errors.append(msg)
+            break
+        connect_timeout = min(8.0, remaining * 0.25)
+        read_timeout = min(attempt_read_timeout, remaining - connect_timeout)
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        if provider == "OpenRouter":
+            headers["HTTP-Referer"] = "https://simplyvora.com"
+            headers["X-Title"] = "SimplyVora Jarvis AI"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.25,
+            "stream": True,
+        }
+        _apply_reasoning_options(payload, provider, model, is_deep)
+        parts = []
+        model_name = model
+        emitted = False
+        try:
+            with requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=(connect_timeout, read_timeout),
+                stream=True,
+            ) as response:
+                if response.status_code == 429:
+                    msg = f"{provider}/{model}: rate limited (429)"
+                    app.logger.warning("LLM stream error: %s", msg)
+                    errors.append(msg)
+                    continue
+                response.raise_for_status()
+                for raw_line in response.iter_lines(decode_unicode=True):
+                    if not raw_line:
+                        continue
+                    line = raw_line.strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        raise RuntimeError(str(chunk["error"])[:240])
+                    if isinstance(chunk, dict) and chunk.get("model"):
+                        model_name = chunk["model"]
+                    choices = chunk.get("choices") if isinstance(chunk, dict) else None
+                    delta = choices[0].get("delta") if choices and isinstance(choices[0], dict) else None
+                    piece = delta.get("content") if isinstance(delta, dict) else None
+                    if isinstance(piece, str) and piece:
+                        if not emitted:
+                            emitted = True
+                            yield ("meta", {"provider": provider, "model": model_name})
+                        parts.append(piece)
+                        yield ("delta", piece)
+            if emitted:
+                yield ("done", {"text": "".join(parts).strip(), "provider": provider, "model": model_name})
+                return
+            msg = f"{provider}/{model}: empty stream response"
+            app.logger.warning("LLM stream error: %s", msg)
+            errors.append(msg)
+        except Exception as exc:
+            if emitted:
+                app.logger.warning("LLM stream interrupted after output (%s/%s): %s", provider, model_name, exc)
+                yield ("done", {"text": ("".join(parts).strip() + "\n\n[Stream interrupted.]").strip(), "provider": provider, "model": model_name})
+                return
+            msg = f"{provider}/{model}: {type(exc).__name__}: {exc}"
+            app.logger.warning("LLM stream error: %s", msg)
+            errors.append(msg)
+
+    yield ("error", errors)
 
 @app.route("/")
 def home():
@@ -687,6 +821,8 @@ def status():
         "fallback_enabled": fallback_enabled,
         "fallback_model": OPENROUTER_FAST_MODEL if fallback_enabled else None,
         "fallback_deep_model": OPENROUTER_DEEP_MODEL if fallback_enabled else None,
+        "groq_fast_effort": os.getenv("JARVIS_GROQ_FAST_EFFORT", "low"),
+        "groq_deep_effort": os.getenv("JARVIS_GROQ_DEEP_EFFORT", "high"),
         "persistent_memory": True,
         "web_intelligence": True,
         "tool_routing": True,
@@ -1104,8 +1240,7 @@ def api_tts():
         return jsonify({"ok": False, "error": f"TTS error: {exc}"}), 500
 
 
-@app.route("/chat", methods=["POST"])
-def chat():
+def _execute_chat(stream=False):
     global DEFAULT_CONVERSATION_ID
     user, error = require_user()
     if error:
@@ -1252,6 +1387,70 @@ def chat():
             indent=2,
             default=str,
         )
+        if stream:
+            is_deep = _is_deep_request(message, route=route, mode=mode)
+            def _generate_stream():
+                try:
+                    yield _sse_event("status", {"text": "Thinking deeply…" if is_deep else "Thinking…"})
+                    final_event = None
+                    for kind, payload in ask_ai_stream(
+                        message,
+                        extra_context=context,
+                        route=route,
+                        mode=mode,
+                        conversation_history=conversation_state["messages"],
+                        memory_store=memory_store,
+                    ):
+                        if kind == "meta":
+                            yield _sse_event("meta", payload)
+                        elif kind == "delta":
+                            yield _sse_event("delta", {"text": payload})
+                        elif kind in ("done", "error"):
+                            final_event = (kind, payload)
+                    if final_event and final_event[0] == "done":
+                        out = final_event[1]
+                        resp_obj = chat_json_response(
+                            message,
+                            out["text"],
+                            conversation_id=conversation_id,
+                            attachments=attachments,
+                            _user=user,
+                            attachments_included=attachments,
+                            provider=out["provider"],
+                            model=out["model"],
+                            mode="Hybrid LLM",
+                        )
+                    else:
+                        fallback_text = (
+                            local_response
+                            + "\n\nThe configured LLM provider was unavailable, so I used my local tools and evidence."
+                        )
+                        resp_obj = chat_json_response(
+                            message,
+                            fallback_text,
+                            conversation_id=conversation_id,
+                            attachments=attachments,
+                            _user=user,
+                            attachments_included=attachments,
+                            provider="Local",
+                            model="Local Autonomous",
+                            mode="Local Autonomous",
+                        )
+                    if isinstance(resp_obj, tuple):
+                        resp_obj = resp_obj[0]
+                    yield _sse_event("done", resp_obj.get_json(silent=True) or {})
+                except Exception as exc:
+                    app.logger.exception("Unhandled error in /chat/stream: %s", exc)
+                    yield _sse_event("error", {"response": "Streaming failed unexpectedly. Please try again."})
+            return _FlaskResponse(
+                _stream_with_context(_generate_stream()),
+                mimetype="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "Connection": "keep-alive",
+                },
+            )
         result = ask_ai(
             message,
             extra_context=context,
@@ -1300,6 +1499,16 @@ def chat():
         mode="Hybrid LLM" if hybrid else "Local Autonomous",
     )
 
+
+
+@app.route("/chat", methods=["POST"])
+def chat():
+    return _execute_chat(stream=False)
+
+
+@app.route("/chat/stream", methods=["POST"])
+def chat_stream():
+    return _execute_chat(stream=True)
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "5000"))
