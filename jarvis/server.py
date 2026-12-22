@@ -431,6 +431,10 @@ def ask_ai(user_message, extra_context="", route="general", mode="auto", convers
             "model": "None",
         }
     system_prompt = build_system_prompt(user_message, extra_context, memory_store)
+    import time
+    total_timeout = float(os.getenv("JARVIS_LLM_TOTAL_TIMEOUT", "75"))
+    attempt_read_timeout = float(os.getenv("JARVIS_LLM_ATTEMPT_TIMEOUT", "35"))
+    deadline = time.monotonic() + total_timeout
     errors = []
     for provider, url, api_key, model in chain:
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -452,21 +456,49 @@ def ask_ai(user_message, extra_context="", route="general", mode="auto", convers
             ],
             "temperature": 0.25,
         }
+        remaining = deadline - time.monotonic()
+        if remaining <= 4.0:
+            msg = f"{provider}/{model}: skipped (total deadline reached)"
+            app.logger.warning("LLM provider skipped: %s", msg)
+            errors.append(msg)
+            break
+        connect_timeout = min(8.0, remaining * 0.25)
+        read_timeout = min(attempt_read_timeout, remaining - connect_timeout)
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=120)
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=(connect_timeout, read_timeout),
+            )
             if response.status_code == 429:
-                errors.append(f"{provider}/{model}: rate limited (429)")
+                msg = f"{provider}/{model}: rate limited (429)"
+                app.logger.warning("LLM provider error: %s", msg)
+                errors.append(msg)
                 continue
             response.raise_for_status()
             data = response.json()
-            text = data["choices"][0]["message"]["content"]
-            return {"text": text, "provider": provider, "model": data.get("model", model)}
+            choices = data.get("choices") if isinstance(data, dict) else None
+            message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+            text = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                msg = f"{provider}/{model}: empty response"
+                app.logger.warning("LLM provider error: %s", msg)
+                errors.append(msg)
+                continue
+            return {"text": text.strip(), "provider": provider, "model": data.get("model", model)}
         except requests.exceptions.Timeout:
-            errors.append(f"{provider}/{model}: timeout")
+            msg = f"{provider}/{model}: timeout"
+            app.logger.warning("LLM provider error: %s", msg)
+            errors.append(msg)
         except requests.exceptions.RequestException as exc:
-            errors.append(f"{provider}/{model}: {exc}")
+            msg = f"{provider}/{model}: {exc}"
+            app.logger.warning("LLM provider error: %s", msg)
+            errors.append(msg)
         except Exception as exc:
-            errors.append(f"{provider}/{model}: unexpected error ({exc})")
+            msg = f"{provider}/{model}: unexpected error ({type(exc).__name__}: {exc})"
+            app.logger.warning("LLM provider error: %s", msg)
+            errors.append(msg)
     return {"text": "All configured AI providers failed:\n- " + "\n- ".join(errors), "provider": "Error", "model": "None"}
 
 
@@ -654,6 +686,7 @@ def status():
         "deep_model": primary_deep_model,
         "fallback_enabled": fallback_enabled,
         "fallback_model": OPENROUTER_FAST_MODEL if fallback_enabled else None,
+        "fallback_deep_model": OPENROUTER_DEEP_MODEL if fallback_enabled else None,
         "persistent_memory": True,
         "web_intelligence": True,
         "tool_routing": True,

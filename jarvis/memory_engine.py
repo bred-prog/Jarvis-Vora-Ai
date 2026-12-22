@@ -22,8 +22,20 @@ class JarvisMemory:
     def _load(self):
         try:
             with open(self.memory_file, "r", encoding="utf-8") as file:
-                return json.load(file)
-        except Exception:
+                data = json.load(file)
+                self.last_load_error = None
+                return data
+        except FileNotFoundError:
+            self.last_load_error = None
+            return {"memories": []}
+        except Exception as exc:
+            import logging
+            self.last_load_error = type(exc).__name__
+            logging.getLogger(__name__).warning(
+                "Memory load failed (%s) for %s",
+                type(exc).__name__,
+                os.path.basename(self.memory_file),
+            )
             return {"memories": []}
 
     def _save(self, data):

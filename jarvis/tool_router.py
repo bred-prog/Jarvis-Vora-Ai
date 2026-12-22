@@ -36,8 +36,23 @@ class JarvisToolRouter:
 
     GREETINGS = {"hi", "hello", "hey", "good morning", "good afternoon", "good evening"}
     STATUS_PHRASES = (
-        "status", "are you online", "are you there", "what can you do",
-        "your capabilities", "system health",
+        "status", "system status", "system health",
+        "are you online", "are you there",
+        "what can you do", "your capabilities",
+        "what is your status", "what's your status",
+    )
+    AUDIT_KEYWORDS = (
+        "check", "diagnos", "audit", "inspect", "broken", "seo",
+        "robots", "crawl", "index", "speed", "link", "title", "h1",
+        "status code",
+    )
+    SEO_TEXT_FILES = re.compile(
+        r"\b(?:robots|ads|app-ads|llms|humans|security)\.txt\b",
+        re.IGNORECASE,
+    )
+    FILE_EXT_URL = re.compile(
+        r"^[^/]+\.(?:pdf|docx|doc|csv|txt|json|py|js|md|zip)$",
+        re.IGNORECASE,
     )
     MEMORY_RECALL_PHRASES = (
         "what do you remember", "show my memories", "my memories",
@@ -58,26 +73,42 @@ class JarvisToolRouter:
         text = str(message).strip().lower()
         if not text:
             return "general_help"
-        if text in self.GREETINGS or re.match(r"^(hi|hello|hey)\b", text):
+        cleaned = re.sub(r"[?.!,]+$", "", text).strip()
+        if cleaned in self.GREETINGS:
             return "greeting"
-        if any(phrase in text for phrase in self.STATUS_PHRASES):
+        if cleaned in self.STATUS_PHRASES:
             return "system_status"
-        if any(phrase in text for phrase in self.MEMORY_RECALL_PHRASES):
-            return "memory_recall"
-        if any(phrase in text for phrase in self.MEMORY_SAVE_PHRASES):
-            return "memory_save"
-        if any(re.search(pattern, text) for pattern in self.PREFERENCE_PATTERNS):
-            return "memory_save"
 
         url = normalize_url(message)
-        if url and any(word in text for word in ("check", "diagnos", "audit", "inspect", "broken", "seo")):
+        has_explicit_scheme = "http://" in text or "https://" in text
+        bare_target = re.sub(r"^https?://", "", url, flags=re.IGNORECASE) if url else ""
+        is_filename_not_url = bool(
+            url and not has_explicit_scheme and self.FILE_EXT_URL.match(bare_target)
+        )
+        effective_url = "" if is_filename_not_url else url
+
+        if effective_url and any(word in text for word in self.AUDIT_KEYWORDS):
             return "url_diagnosis"
+
+        if any(phrase in text for phrase in self.MEMORY_RECALL_PHRASES) and not effective_url:
+            return "memory_recall"
+
+        has_question = "?" in text
+        is_substantive = len(text) > 120 or "\n" in text
+        if not effective_url and not (has_question and is_substantive):
+            if any(phrase in text for phrase in self.MEMORY_SAVE_PHRASES):
+                return "memory_save"
+            if not has_question and len(text) <= 140:
+                if any(re.search(pattern, text) for pattern in self.PREFERENCE_PATTERNS):
+                    return "memory_save"
+
+        text_without_seo_txt = self.SEO_TEXT_FILES.sub("", text)
         if any(phrase in text for phrase in (
             "read file", "read the file", "open file", "open the file",
             "read document", "my files", "search files", "scan folder",
             "list files", "show files", "scan my files", "search my files",
             "scan this folder",
-        )) or any(ext in text for ext in (".pdf", ".docx", ".csv", ".txt")):
+        )) or any(ext in text_without_seo_txt for ext in (".pdf", ".docx", ".csv", ".txt")):
             return "file_analysis"
         if any(phrase in text for phrase in (
             "research", "search the web", "search online", "look this up",
@@ -85,7 +116,7 @@ class JarvisToolRouter:
             "what is happening",
         )):
             return "web_research"
-        if url:
+        if effective_url:
             return "url_diagnosis"
         if any(phrase in text for phrase in (
             "debug", "fix this code", "review this code", "analyze this code",
