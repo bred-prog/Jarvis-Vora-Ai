@@ -8,6 +8,8 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from .tool_router import normalize_url
+
 
 class WebIntelligence:
     """Bounded HTTP research and website diagnostics without a browser runtime."""
@@ -41,12 +43,22 @@ class WebIntelligence:
         return {item[4][0] for item in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)}
 
     def _validate_url(self, url):
-        parsed = urlparse(str(url).strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        cleaned_url = normalize_url(url)
+        if not cleaned_url:
+            return None, "Only absolute HTTP and HTTPS URLs are supported."
+        try:
+            parsed = urlparse(cleaned_url)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError as exc:
+            return None, f"Invalid URL: {exc}"
+        if parsed.scheme not in {"http", "https"} or not hostname:
             return None, "Only absolute HTTP and HTTPS URLs are supported."
         if parsed.username or parsed.password:
             return None, "URLs containing embedded credentials are not allowed."
-        hostname = parsed.hostname.rstrip(".").lower()
+        if port is not None and not 1 <= port <= 65535:
+            return None, "The URL contains an invalid port."
+        hostname = hostname.rstrip(".").lower()
         if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith((".localhost", ".local", ".internal")):
             return None, "Local and internal network hosts are not allowed."
         try:
@@ -59,20 +71,25 @@ class WebIntelligence:
                     return None, "Private, reserved, and local network addresses are not allowed."
         except (OSError, ValueError):
             return None, "The hostname could not be resolved safely."
-        return parsed.geturl(), None
+        return cleaned_url, None
 
     @staticmethod
     def clean_result_url(url):
         if not url:
             return ""
-        if "uddg=" in url:
-            target = parse_qs(urlparse(url).query).get("uddg", [])
-            if target:
-                url = unquote(target[0])
-        if url.startswith("//"):
-            url = "https:" + url
-        parsed = urlparse(url)
-        return url if parsed.scheme in {"http", "https"} and parsed.hostname else ""
+        try:
+            if "uddg=" in url:
+                target = parse_qs(urlparse(url).query).get("uddg", [])
+                if target:
+                    url = unquote(target[0])
+        except ValueError:
+            return ""
+        normalized = normalize_url(url)
+        try:
+            parsed = urlparse(normalized)
+            return normalized if parsed.scheme in {"http", "https"} and parsed.hostname else ""
+        except ValueError:
+            return ""
 
     def _get_limited(self, url, max_bytes=None):
         """Fetch one public URL, manually validating redirects and bounding bytes."""

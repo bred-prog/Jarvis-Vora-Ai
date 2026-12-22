@@ -18,6 +18,11 @@ python -m jarvis.server
 Open `http://localhost:5000`. API keys are optional; add them to `.env` to
 enable deeper LLM reasoning.
 
+Chat history is stored separately in `jarvis/memory/chat_history.json` (up to
+100 messages), mirrored in browser storage, and redacted for common credential
+formats. `GET /api/history` loads the server copy; `POST /api/history/clear`
+clears it.
+
 ## Deploy on Railway or Render
 
 Create a web service from this repository and use the included `Procfile`.

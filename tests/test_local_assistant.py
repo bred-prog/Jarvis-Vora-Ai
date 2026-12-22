@@ -1,5 +1,5 @@
 from jarvis.coding_intelligence import CodingIntelligence
-from jarvis.memory_engine import JarvisMemory
+from jarvis.memory_engine import JarvisChatHistory, JarvisMemory
 from jarvis.orchestrator import JarvisOrchestrator
 from jarvis.server import app
 from jarvis.tool_router import JarvisToolRouter
@@ -33,8 +33,20 @@ def test_local_mode_greeting_status_memory_and_knowledge(tmp_path):
 
     status = assistant.execute("Are you online?")
     assert status["route"] == "system_status"
-    assert "Local Autonomous mode" in status["local_response"]
-    assert "Persistent memories: 1" in status["local_response"]
+    assert "active mode: Local Autonomous" in status["local_response"]
+    assert "Memory Engine: 1 saved entries" in status["local_response"]
+    for module in (
+        "Memory Engine", "Knowledge Base", "Web Intelligence",
+        "Coding Intelligence", "File Intelligence", "Try:",
+        "GROQ_API_KEY not configured", "OPENROUTER_API_KEY not configured",
+    ):
+        assert module in status["local_response"]
+    hybrid_status = assistant.execute(
+        "status", hybrid=True, groq_configured=True, openrouter_configured=False
+    )["local_response"]
+    assert "active mode: Hybrid LLM" in hybrid_status
+    assert "GROQ_API_KEY configured" in hybrid_status
+    assert "OPENROUTER_API_KEY not configured" in hybrid_status
 
     recall = assistant.execute("What do you remember?")
     assert recall["route"] == "memory_recall"
@@ -90,6 +102,7 @@ def test_server_local_chat_without_keys(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "OPENROUTER_API_KEY", "")
     monkeypatch.setattr(server, "memory", JarvisMemory(str(tmp_path / "server-memory.json")))
     monkeypatch.setattr(server.orchestrator, "memory", server.memory)
+    monkeypatch.setattr(server, "chat_history", JarvisChatHistory(str(tmp_path / "chat-history.json")))
 
     client = app.test_client()
     response = client.post("/chat", json={"message": "Hello"})
@@ -115,12 +128,13 @@ def test_provider_routing_escalates_complex_tasks(monkeypatch):
     assert server.select_provider_chain("Debug this code", route="code_analysis", mode="auto")[0][3] == server.GROQ_DEEP_MODEL
 
 
-def test_hybrid_chat_passes_local_knowledge_to_fast_model(monkeypatch):
+def test_hybrid_chat_passes_local_knowledge_to_fast_model(monkeypatch, tmp_path):
     import jarvis.server as server
 
     captured = {}
     monkeypatch.setattr(server, "GROQ_API_KEY", "test-key")
     monkeypatch.setattr(server, "OPENROUTER_API_KEY", "")
+    monkeypatch.setattr(server, "chat_history", JarvisChatHistory(str(tmp_path / "chat-history.json")))
 
     class Response:
         status_code = 200
@@ -178,3 +192,57 @@ def test_local_file_read_search_and_scan(tmp_path):
     listed = assistant.execute("list my files")
     assert "note.txt" in listed["local_response"]
     assert ".env" not in listed["local_response"]
+
+
+def test_chat_history_redacts_secrets_and_obeys_cap(tmp_path):
+    history = JarvisChatHistory(str(tmp_path / "chat-history.json"), max_messages=3)
+    history.save_chat_turn(
+        "GROQ_API_KEY=history-sentinel\n"
+        "-----BEGIN PRIVATE KEY-----\ndemo-private-material\n-----END PRIVATE KEY-----",
+        "Authorization: Bearer demo-secret",
+    )
+    initial_file = (tmp_path / "chat-history.json").read_text(encoding="utf-8")
+    assert "history-sentinel" not in initial_file
+    assert "demo-private-material" not in initial_file
+    assert "demo-secret" not in initial_file
+    history.save_chat_turn("Second question", "Second answer")
+
+    messages = history.get_chat_history()
+    assert len(messages) == 3
+    assert all("history-sentinel" not in item["content"] for item in messages)
+    assert all("demo-private-material" not in item["content"] for item in messages)
+    assert all("demo-secret" not in item["content"] for item in messages)
+    raw_history = (tmp_path / "chat-history.json").read_text(encoding="utf-8")
+    assert "history-sentinel" not in raw_history
+    assert "demo-private-material" not in raw_history
+    assert "demo-secret" not in raw_history
+
+
+def test_history_api_persists_and_clears_chat(monkeypatch, tmp_path):
+    import jarvis.server as server
+
+    monkeypatch.setattr(server, "GROQ_API_KEY", "")
+    monkeypatch.setattr(server, "OPENROUTER_API_KEY", "")
+    monkeypatch.setattr(server, "memory", JarvisMemory(str(tmp_path / "memories.json")))
+    monkeypatch.setattr(server.orchestrator, "memory", server.memory)
+    history_path = tmp_path / "history.json"
+    monkeypatch.setattr(server, "chat_history", JarvisChatHistory(str(history_path)))
+    client = app.test_client()
+
+    result = client.post(
+        "/chat",
+        json={"message": "Can you explain GROQ_API_KEY=history-sentinel?"},
+    )
+    assert result.status_code == 200
+    monkeypatch.setattr(server, "chat_history", JarvisChatHistory(str(history_path)))
+    history = client.get("/api/history")
+    assert history.status_code == 200
+    assert history.headers["Cache-Control"] == "no-store"
+    assert history.json["count"] == 2
+    assert "history-sentinel" not in str(history.json)
+    assert "[REDACTED]" in str(history.json)
+
+    cleared = client.post("/api/history/clear")
+    assert cleared.status_code == 200
+    assert cleared.json["success"] is True
+    assert client.get("/api/history").json == {"count": 0, "messages": []}

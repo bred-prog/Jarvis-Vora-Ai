@@ -1,5 +1,6 @@
 from urllib.parse import urlparse
 
+from jarvis.tool_router import JarvisToolRouter
 from jarvis.web_intelligence import WebIntelligence
 
 
@@ -38,6 +39,38 @@ def test_diagnose_url_reports_seo_evidence_and_fixes(monkeypatch):
     assert "The document has no non-empty <title>." in result["root_cause_diagnosis"]
     assert "meta description" in result["root_cause_diagnosis"][1].lower()
     assert any(item.get("patch", "").startswith("<title>") for item in result["concrete_fixes"])
+
+
+def test_diagnose_simplyvora_url_and_clean_trailing_punctuation(monkeypatch):
+    router = JarvisToolRouter()
+    web = WebIntelligence()
+    monkeypatch.setattr(web, "_resolve_host", lambda hostname: {"93.184.216.34"})
+    requests_seen = []
+    html = (
+        '<html lang="en"><head><meta charset="utf-8"><title>SimplyVora</title>'
+        '<meta name="description" content="Simple living"></head>'
+        "<body><h1>SimplyVora</h1><p>Useful information for readers.</p></body></html>"
+    )
+
+    def mock_get(url, **kwargs):
+        requests_seen.append(url)
+        return FakeResponse(html, url=url)
+
+    web.session.get = mock_get
+    inputs = (
+        ("Diagnose https://simplyvora.com", "https://simplyvora.com"),
+        ("Diagnose https://simplyvora.com.", "https://simplyvora.com"),
+        ('Diagnose (https://simplyvora.com/).', "https://simplyvora.com/"),
+        ('Diagnose "[https://simplyvora.com/path]".', "https://simplyvora.com/path"),
+        ("Diagnose simplyvora.com", "https://simplyvora.com"),
+    )
+    for message, expected_url in inputs:
+        assert router.route(message) == "url_diagnosis"
+        assert router.extract_url(message) == expected_url
+        result = web.diagnose_url(message)
+        assert result["success"] is True
+        assert result["url"] == expected_url
+    assert requests_seen == [expected for _, expected in inputs]
 
 
 def test_research_handles_mocked_search_and_page_fetch(monkeypatch):

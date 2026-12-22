@@ -7,7 +7,7 @@ import requests
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, render_template
 
-from .memory_engine import JarvisMemory
+from .memory_engine import JarvisChatHistory, JarvisMemory
 from .web_intelligence import WebIntelligence
 from .tool_router import JarvisToolRouter
 from .file_intelligence import FileIntelligence
@@ -41,7 +41,9 @@ config = load_json_file(CONFIG_PATH, {
 knowledge = load_json_file(KNOWLEDGE_PATH, {})
 
 MEMORY_PATH = BASE_DIR / "memory" / "memories.json"
+CHAT_HISTORY_PATH = BASE_DIR / "memory" / "chat_history.json"
 memory = JarvisMemory(str(MEMORY_PATH))
+chat_history = JarvisChatHistory(str(CHAT_HISTORY_PATH))
 web = WebIntelligence()
 router = JarvisToolRouter()
 files = FileIntelligence()
@@ -290,7 +292,9 @@ def home():
 @app.route("/status")
 def status():
     active_status = orchestrator.get_status(
-        hybrid=bool(GROQ_API_KEY or OPENROUTER_API_KEY)
+        hybrid=bool(GROQ_API_KEY or OPENROUTER_API_KEY),
+        groq_configured=bool(GROQ_API_KEY),
+        openrouter_configured=bool(OPENROUTER_API_KEY),
     )
     primary_fast_model = GROQ_FAST_MODEL if GROQ_API_KEY else OPENROUTER_FAST_MODEL
     primary_deep_model = GROQ_DEEP_MODEL if GROQ_API_KEY else OPENROUTER_DEEP_MODEL
@@ -310,10 +314,44 @@ def status():
         "file_intelligence": True,
         "coding_intelligence": True,
         "mode": active_status["mode"],
+        "groq_api_key_configured": active_status["groq_api_key_configured"],
+        "openrouter_api_key_configured": active_status["openrouter_api_key_configured"],
         "memory_count": active_status["memory_count"],
         "knowledge_base_loaded": active_status["knowledge_base_loaded"],
         "knowledge_base_sections": active_status["knowledge_base_sections"],
     })
+
+
+def chat_json_response(user_message, response, **extra):
+    try:
+        chat_history.save_chat_turn(user_message, response)
+    except (OSError, ValueError, TypeError) as exc:
+        app.logger.exception("Could not persist chat history")
+        response += "\n\nI couldn't save this conversation to persistent chat history."
+    payload = {"response": response, **extra}
+    return jsonify(payload)
+
+
+@app.route("/api/history", methods=["GET"])
+def get_chat_history():
+    try:
+        messages = chat_history.get_chat_history()
+    except (OSError, ValueError, TypeError) as exc:
+        app.logger.exception("Could not load chat history")
+        return jsonify({"error": "Chat history could not be loaded."}), 500
+    response = jsonify({"messages": messages, "count": len(messages)})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/history/clear", methods=["POST"])
+def clear_chat_history():
+    try:
+        chat_history.clear_chat_history()
+    except (OSError, ValueError, TypeError) as exc:
+        app.logger.exception("Could not clear chat history")
+        return jsonify({"success": False, "error": "Chat history could not be cleared."}), 500
+    return jsonify({"success": True, "messages": []})
 
 
 @app.route("/chat", methods=["POST"])
@@ -328,7 +366,12 @@ def chat():
         return jsonify({"response": "Please give me a message or task."})
 
     hybrid = bool(GROQ_API_KEY or OPENROUTER_API_KEY)
-    execution = orchestrator.execute(message, hybrid=hybrid)
+    execution = orchestrator.execute(
+        message,
+        hybrid=hybrid,
+        groq_configured=bool(GROQ_API_KEY),
+        openrouter_configured=bool(OPENROUTER_API_KEY),
+    )
     route = execution.get("route", "general_help")
     if execution.get("requires_confirmation"):
         global pending_authorization
@@ -337,12 +380,13 @@ def chat():
             "route": route,
             "plan": execution["plan"],
         }
-        return jsonify({
-            "response": execution["local_response"],
-            "requires_confirmation": True,
-            "route": route,
-            "plan": execution["plan"],
-        })
+        return chat_json_response(
+            message,
+            execution["local_response"],
+            requires_confirmation=True,
+            route=route,
+            plan=execution["plan"],
+        )
 
     local_response = execution.get("local_response", "I couldn't complete that request locally.")
     if hybrid and route in {
@@ -361,29 +405,32 @@ def chat():
         )
         result = ask_ai(message, extra_context=context, route=route, mode=mode)
         if result["provider"] not in ("None", "Error"):
-            return jsonify({
-                "response": result["text"],
-                "provider": result["provider"],
-                "model": result["model"],
-                "mode": "Hybrid LLM",
-            })
+            return chat_json_response(
+                message,
+                result["text"],
+                provider=result["provider"],
+                model=result["model"],
+                mode="Hybrid LLM",
+            )
         # A provider outage should not disable local capabilities.
         local_response += (
             "\n\nThe configured LLM provider was unavailable, so I used my local tools and evidence."
         )
-        return jsonify({
-            "response": local_response,
-            "provider": "Local",
-            "model": "Local Autonomous",
-            "mode": "Local Autonomous",
-        })
+        return chat_json_response(
+            message,
+            local_response,
+            provider="Local",
+            model="Local Autonomous",
+            mode="Local Autonomous",
+        )
 
-    return jsonify({
-        "response": local_response,
-        "provider": "Local" if not hybrid else "Local",
-        "model": "Local Autonomous",
-        "mode": "Hybrid LLM" if hybrid else "Local Autonomous",
-    })
+    return chat_json_response(
+        message,
+        local_response,
+        provider="Local",
+        model="Local Autonomous",
+        mode="Hybrid LLM" if hybrid else "Local Autonomous",
+    )
 
 
 if __name__ == "__main__":

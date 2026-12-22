@@ -48,7 +48,10 @@ class JarvisOrchestrator:
             "plan": plan,
         }
 
-    def execute(self, message, hybrid=False):
+    def execute(
+        self, message, hybrid=False, groq_configured=False,
+        openrouter_configured=False,
+    ):
         analysis = self.analyze(message)
         if not analysis.get("success"):
             return analysis
@@ -76,7 +79,11 @@ class JarvisOrchestrator:
         elif route == "memory_recall":
             response, tool_context["memories"] = self._recall_memories()
         elif route == "system_status":
-            status = self.get_status(hybrid=hybrid)
+            status = self.get_status(
+                hybrid=hybrid,
+                groq_configured=groq_configured,
+                openrouter_configured=openrouter_configured,
+            )
             tool_context["system_status"] = status
             response = self._format_status(status)
         elif route == "knowledge_query":
@@ -119,7 +126,7 @@ class JarvisOrchestrator:
             "requires_confirmation": False,
         }
 
-    def get_status(self, hybrid=False):
+    def get_status(self, hybrid=False, groq_configured=False, openrouter_configured=False):
         try:
             memories = self.memory.get_all()
             memory_count = len(memories)
@@ -127,6 +134,8 @@ class JarvisOrchestrator:
             memory_count = 0
         return {
             "mode": "Hybrid LLM" if hybrid else "Local Autonomous",
+            "groq_api_key_configured": bool(groq_configured),
+            "openrouter_api_key_configured": bool(openrouter_configured),
             "memory_count": memory_count,
             "knowledge_base_loaded": bool(self.knowledge),
             "knowledge_base_sections": len(self.knowledge),
@@ -433,13 +442,22 @@ class JarvisOrchestrator:
     def _format_status(status):
         tools = status["tools"]
         return (
-            f"Jarvis is online in {status['mode']} mode.\n"
-            f"- Persistent memories: {status['memory_count']}\n"
-            f"- Knowledge base: {'loaded' if status['knowledge_base_loaded'] else 'not loaded'} "
-            f"({status['knowledge_base_sections']} sections)\n"
-            f"- Web intelligence: {'available' if tools['web_intelligence'] else 'unavailable'}\n"
-            f"- Coding intelligence: {'available' if tools['coding_intelligence'] else 'unavailable'}\n"
-            f"- File intelligence: {'available' if tools['file_intelligence'] else 'unavailable'}"
+            f"Jarvis is online — active mode: {status['mode']}.\n"
+            f"API configuration: GROQ_API_KEY {'configured' if status['groq_api_key_configured'] else 'not configured'}; "
+            f"OPENROUTER_API_KEY {'configured' if status['openrouter_api_key_configured'] else 'not configured'}.\n\n"
+            "Active modules:\n"
+            f"- Memory Engine: {status['memory_count']} saved entries; saves and recalls your preferences and facts.\n"
+            f"- Knowledge Base: {'loaded' if status['knowledge_base_loaded'] else 'not loaded'} "
+            f"({status['knowledge_base_sections']} sections); answers from SimplyVora's local reference data.\n"
+            f"- Web Intelligence: {'available' if tools['web_intelligence'] else 'unavailable'}; "
+            "researches sources and diagnoses public URLs with concrete fixes.\n"
+            f"- Coding Intelligence: {'available' if tools['coding_intelligence'] else 'unavailable'}; "
+            "checks Python, JSON, and HTML syntax plus common issues.\n"
+            f"- File Intelligence: {'available' if tools['file_intelligence'] else 'unavailable'}; "
+            "reads and searches supported files in the project.\n\n"
+            "Try: “Remember that I prefer weekly planning.”; “What do you remember?”; "
+            "“Diagnose https://simplyvora.com”; “Check this code: ```python\ndef run():\n    return 1\n```”; "
+            "or “Read the file README.md”."
         )
 
     @staticmethod

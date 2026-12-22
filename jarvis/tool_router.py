@@ -2,6 +2,35 @@ import re
 from urllib.parse import urlparse
 
 
+URL_PATTERN = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+BARE_DOMAIN_PATTERN = re.compile(
+    r"(?<![\w@])(?:[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.)+[a-z]{2,}"
+    r"(?::\d{1,5})?(?:/[^\s<>\"'`]*)?",
+    re.IGNORECASE,
+)
+
+
+def normalize_url(value):
+    """Extract and clean a public URL token, adding HTTPS to bare domains."""
+    text = str(value or "").strip()
+    match = URL_PATTERN.search(text)
+    if match:
+        candidate = match.group(0)
+    else:
+        match = BARE_DOMAIN_PATTERN.search(text)
+        if not match:
+            return ""
+        candidate = "https://" + match.group(0)
+
+    candidate = candidate.strip(" \t\r\n\"'`<>")
+    while candidate and candidate[-1] in ".,!?;:":
+        candidate = candidate[:-1]
+    for closing, opening in ((")", "("), ("]", "["), ("}", "{")):
+        while candidate.endswith(closing) and candidate.count(closing) > candidate.count(opening):
+            candidate = candidate[:-1]
+    return candidate
+
+
 class JarvisToolRouter:
     """Classify a message into a local assistant capability."""
 
@@ -40,8 +69,8 @@ class JarvisToolRouter:
         if any(re.search(pattern, text) for pattern in self.PREFERENCE_PATTERNS):
             return "memory_save"
 
-        urls = re.findall(r"https?://[^\s<>\"']+", str(message), re.IGNORECASE)
-        if urls and any(word in text for word in ("check", "diagnos", "audit", "inspect", "broken", "seo")):
+        url = normalize_url(message)
+        if url and any(word in text for word in ("check", "diagnos", "audit", "inspect", "broken", "seo")):
             return "url_diagnosis"
         if any(phrase in text for phrase in (
             "read file", "read the file", "open file", "open the file",
@@ -56,7 +85,7 @@ class JarvisToolRouter:
             "what is happening",
         )):
             return "web_research"
-        if "http://" in text or "https://" in text:
+        if url:
             return "url_diagnosis"
         if any(phrase in text for phrase in (
             "debug", "fix this code", "review this code", "analyze this code",
@@ -72,12 +101,12 @@ class JarvisToolRouter:
 
     @staticmethod
     def extract_url(message):
-        match = re.search(r"https?://[^\s<>\"']+", str(message), re.IGNORECASE)
-        if not match:
-            return None
-        return match.group(0).rstrip(".,!?;:)")
+        return normalize_url(message) or None
 
     @staticmethod
     def is_valid_url_shape(url):
-        parsed = urlparse(url or "")
-        return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+        try:
+            parsed = urlparse(normalize_url(url))
+            return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+        except ValueError:
+            return False
