@@ -1,0 +1,1 @@
+"""SimplyVora Jarvis application package."""

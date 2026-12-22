@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SimplyVora Jarvis AI</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: Arial, Helvetica, sans-serif; background: #0b1220; color: #f5f7fa; height: 100vh; overflow: hidden; }
+        .app { display: flex; height: 100vh; }
+        .sidebar { width: 250px; background: #101827; border-right: 1px solid #263247; padding: 24px 18px; display: flex; flex-direction: column; }
+        .brand { font-size: 22px; font-weight: 700; color: #8ee36b; }
+        .subtitle { color: #8e9aad; font-size: 13px; margin: 6px 0 28px; }
+        .status { background: #151f30; border: 1px solid #263247; border-radius: 12px; padding: 14px; font-size: 13px; color: #b8c2d1; line-height: 1.5; white-space: pre-line; }
+        .status strong { display: block; color: #8ee36b; margin-bottom: 8px; }
+        .features { margin-top: 20px; color: #9ca8ba; font-size: 13px; line-height: 1.9; }
+        .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+        .topbar { height: 70px; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; border-bottom: 1px solid #263247; background: #0e1625; }
+        .topbar-left { display: flex; align-items: center; }
+        .topbar-title { font-size: 18px; font-weight: 600; }
+        .online { margin-left: 12px; font-size: 12px; color: #8ee36b; background: #17301b; padding: 5px 9px; border-radius: 20px; }
+        #modeSelect { background: #151f30; color: #f5f7fa; border: 1px solid #334158; border-radius: 10px; padding: 8px 12px; }
+        #chat { flex: 1; overflow-y: auto; padding: 30px; }
+        .welcome { max-width: 750px; margin: 70px auto; text-align: center; }
+        .welcome-icon { font-size: 48px; margin-bottom: 15px; }
+        .welcome h1 { margin: 0 0 12px; font-size: 30px; }
+        .welcome p { color: #9ca8ba; line-height: 1.6; }
+        .message { max-width: 850px; margin: 0 auto 20px; display: flex; flex-direction: column; }
+        .message.user { align-items: flex-end; }
+        .message.assistant { align-items: flex-start; }
+        .bubble { max-width: 78%; padding: 14px 17px; border-radius: 16px; line-height: 1.55; white-space: pre-wrap; word-wrap: break-word; }
+        .assistant .bubble { background: #151f30; border: 1px solid #263247; }
+        .user .bubble { background: #276749; color: white; }
+        .meta { font-size: 11px; color: #657286; margin-top: 5px; padding: 0 6px; }
+        .composer { padding: 18px 28px 24px; border-top: 1px solid #263247; background: #0e1625; }
+        .input-area { max-width: 850px; margin: 0 auto; display: flex; gap: 10px; background: #151f30; border: 1px solid #334158; border-radius: 16px; padding: 8px; }
+        #messageInput { flex: 1; border: none; outline: none; background: transparent; color: white; font-size: 15px; padding: 12px; }
+        #sendButton { border: none; border-radius: 12px; padding: 0 20px; background: #8ee36b; color: #10200d; font-weight: 700; cursor: pointer; }
+        #sendButton:disabled { opacity: 0.5; cursor: not-allowed; }
+        .hint { max-width: 850px; margin: 9px auto 0; text-align: center; font-size: 11px; color: #657286; }
+        .typing { color: #8e9aad; font-style: italic; }
+        @media (max-width: 700px) {
+            .sidebar { display: none; }
+            #chat { padding: 18px; }
+            .composer { padding: 12px; }
+            .bubble { max-width: 90%; }
+            .topbar { padding: 0 14px; }
+        }
+    </style>
+</head>
+<body>
+<div class="app">
+    <aside class="sidebar">
+        <div class="brand">SimplyVora</div>
+        <div class="subtitle">JARVIS AI</div>
+        <div class="status" id="statusBox"><strong>● Connecting...</strong>Checking provider...</div>
+        <div class="features">
+            ✓ Auto / Manual Routing<br>
+            ✓ Groq + OpenRouter Backup<br>
+            ✓ SimplyVora SEO Mode<br>
+            ✓ Persistent Memory<br>
+            ✓ Web &amp; File Intelligence
+        </div>
+    </aside>
+    <main class="main">
+        <header class="topbar">
+            <div class="topbar-left">
+                <div class="topbar-title">SimplyVora Jarvis</div>
+                <div class="online">ONLINE</div>
+            </div>
+            <select id="modeSelect" title="Model Routing Mode">
+                <option value="auto" selected>Auto (Smart)</option>
+                <option value="fast">Fast Model</option>
+                <option value="deep">Deep Reasoning</option>
+            </select>
+        </header>
+        <section id="chat">
+            <div class="welcome" id="welcome">
+                <div class="welcome-icon">🤖</div>
+                <h1>How can I help you?</h1>
+                <p>I'm SimplyVora Jarvis, tuned for SEO, keyword strategy, content planning, coding, and growing SimplyVora.com.</p>
+            </div>
+        </section>
+        <div class="composer">
+            <div class="input-area">
+                <input id="messageInput" type="text" placeholder="Message Jarvis..." autocomplete="off">
+                <button id="sendButton">Send</button>
+            </div>
+            <div class="hint">Auto switches between fast and deep models based on your task • Press Enter to send</div>
+        </div>
+    </main>
+</div>
+<script>
+    const chat = document.getElementById("chat");
+    const input = document.getElementById("messageInput");
+    const sendButton = document.getElementById("sendButton");
+    const welcome = document.getElementById("welcome");
+    const modeSelect = document.getElementById("modeSelect");
+    const statusBox = document.getElementById("statusBox");
+
+    function renderStatus(title, lines) {
+        statusBox.textContent = "";
+        const heading = document.createElement("strong");
+        heading.textContent = title;
+        statusBox.appendChild(heading);
+        statusBox.appendChild(document.createTextNode(lines.join("\n")));
+    }
+
+    async function loadStatus() {
+        try {
+            const res = await fetch("/status", { cache: "no-store" });
+            const s = await res.json();
+            const lines = [String(s.provider || "Unknown"), "Fast: " + String(s.model || "N/A"), "Deep: " + String(s.deep_model || "N/A")];
+            if (s.fallback_enabled) lines.push("Backup: OpenRouter (" + String(s.fallback_model || "openrouter/free") + ")");
+            renderStatus("● System Online", lines);
+        } catch (error) {
+            renderStatus("● Offline", ["Could not reach server."]);
+        }
+    }
+
+    function addMessage(text, sender, metaText = "") {
+        if (welcome) welcome.remove();
+        const message = document.createElement("div");
+        message.className = "message " + sender;
+        const bubble = document.createElement("div");
+        bubble.className = "bubble";
+        bubble.textContent = text;
+        message.appendChild(bubble);
+        let meta = null;
+        if (sender === "assistant") {
+            meta = document.createElement("div");
+            meta.className = "meta";
+            meta.textContent = metaText;
+            message.appendChild(meta);
+        }
+        chat.appendChild(message);
+        chat.scrollTop = chat.scrollHeight;
+        return { bubble, meta };
+    }
+
+    async function sendMessage() {
+        const message = input.value.trim();
+        if (!message) return;
+        addMessage(message, "user");
+        input.value = "";
+        input.disabled = true;
+        sendButton.disabled = true;
+        const { bubble, meta } = addMessage("Jarvis is thinking...", "assistant");
+        bubble.classList.add("typing");
+        try {
+            const response = await fetch("/chat", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ message, mode: modeSelect.value })
+            });
+            const data = await response.json();
+            bubble.classList.remove("typing");
+            bubble.textContent = data.response || "Jarvis returned an unexpected response.";
+            if (meta && data.provider && data.model && data.model !== "None") {
+                meta.textContent = `${data.provider} · ${data.model}`;
+            }
+        } catch (error) {
+            bubble.classList.remove("typing");
+            bubble.textContent = "I couldn't connect to Jarvis. Please make sure the server is running.";
+        } finally {
+            input.disabled = false;
+            sendButton.disabled = false;
+            input.focus();
+        }
+    }
+
+    sendButton.addEventListener("click", sendMessage);
+    input.addEventListener("keydown", event => {
+        if (event.key === "Enter") sendMessage();
+    });
+    loadStatus();
+    input.focus();
+</script>
+</body>
+</html>

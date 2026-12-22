@@ -1,0 +1,10 @@
+{
+  "assistant_name": "SimplyVora Jarvis",
+  "owner_name": "Kenneth Vora",
+  "organization": "SimplyVora",
+  "model": "llama3.2:3b",
+  "ollama_url": "http://127.0.0.1:11434/api/chat",
+  "memory_enabled": true,
+  "professional_mode": true,
+  "require_confirmation_for_risky_actions": true
+}
