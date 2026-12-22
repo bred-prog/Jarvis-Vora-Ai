@@ -514,6 +514,7 @@ def ask_ai(user_message, extra_context="", route="general", mode="auto", convers
                 errors.append(msg)
                 continue
             response.raise_for_status()
+            response.encoding = "utf-8"
             data = response.json()
             choices = data.get("choices") if isinstance(data, dict) else None
             message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
@@ -591,6 +592,7 @@ def ask_ai_stream(user_message, extra_context="", route="general", mode="auto", 
                     errors.append(msg)
                     continue
                 response.raise_for_status()
+                response.encoding = "utf-8"
                 for raw_line in response.iter_lines(decode_unicode=True):
                     if not raw_line:
                         continue
