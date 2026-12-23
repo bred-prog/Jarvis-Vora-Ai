@@ -1,0 +1,26 @@
+name: Jarvis Smoke Tests
+
+on:
+  push:
+    branches:
+      - cloud-edition-v1
+      - main
+  pull_request:
+    branches:
+      - cloud-edition-v1
+      - main
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run offline smoke suite
+        run: python3 -m unittest tests/test_jarvis_smoke.py -v
