@@ -26,7 +26,7 @@ class IntegrationsRegistry:
                 "status": "Connected" if wordpress_ready else "Not Configured",
                 "mode": "Read-Only",
                 "setup_variables": ["WORDPRESS_SITE_URL", "WORDPRESS_USERNAME", "WORDPRESS_APP_PASSWORD"],
-                "capabilities": ["Check REST API connectivity", "Read site metadata"],
+                "capabilities": ["Check REST API connectivity", "Read site metadata", "List recent posts/pages"],
             },
             {
                 "id": "blogger", "name": "Blogger",
@@ -40,7 +40,7 @@ class IntegrationsRegistry:
                 "status": "Connected" if github_ready else "Not Configured",
                 "mode": "Approval Required",
                 "setup_variables": ["GITHUB_TOKEN", "GITHUB_REPO"],
-                "capabilities": ["Create branches", "Open upgrade pull requests"],
+                "capabilities": ["Read repo/branch status", "Create branches (approval required)", "Open upgrade pull requests (approval required)"],
             },
             {
                 "id": "gmail", "name": "Gmail",
@@ -120,6 +120,105 @@ class IntegrationsRegistry:
             return {"success": True, "post": response.json()}
         except (requests.RequestException, ValueError):
             return {"success": False, "error": "Blogger draft could not be created."}
+
+    @staticmethod
+    def _validate_public_https_url(url):
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            return None, "Configure an HTTPS URL without embedded credentials."
+        try:
+            addresses = {
+                item[4][0]
+                for item in socket.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM)
+            }
+            if not addresses or any(not ipaddress.ip_address(addr).is_global for addr in addresses):
+                return None, "Host must resolve only to public IP addresses."
+        except (OSError, ValueError):
+            return None, "Host could not be resolved safely."
+        return parsed, None
+
+    @classmethod
+    def wordpress_summary(cls, limit=5, timeout=(3, 6)):
+        """Read-only WordPress REST metadata and recent post/page titles."""
+        site = os.getenv("WORDPRESS_SITE_URL", "").strip()
+        parsed, err = cls._validate_public_https_url(site)
+        if err:
+            return {"success": False, "error": err}
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        username = os.getenv("WORDPRESS_USERNAME", "").strip()
+        password = os.getenv("WORDPRESS_APP_PASSWORD", "").strip()
+        auth = (username, password) if (username and password) else None
+        bounded_limit = max(1, min(int(limit or 5), 10))
+        summary = {"success": True, "site": base, "authenticated": bool(auth), "posts": [], "pages": []}
+        try:
+            root_resp = requests.get(f"{base}/wp-json", auth=auth, timeout=timeout, allow_redirects=False)
+            if root_resp.status_code == 200:
+                root_json = root_resp.json()
+                summary["name"] = root_json.get("name", "")
+                summary["description"] = root_json.get("description", "")
+            for kind in ("posts", "pages"):
+                resp = requests.get(
+                    f"{base}/wp-json/wp/v2/{kind}",
+                    params={"per_page": bounded_limit, "_fields": "id,slug,status,link,title.rendered"},
+                    auth=auth,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+                if resp.status_code == 200:
+                    items = resp.json() if isinstance(resp.json(), list) else []
+                    summary[kind] = [
+                        {
+                            "id": item.get("id"),
+                            "slug": item.get("slug"),
+                            "status": item.get("status"),
+                            "link": item.get("link"),
+                            "title": (item.get("title") or {}).get("rendered", ""),
+                        }
+                        for item in items
+                        if isinstance(item, dict)
+                    ]
+            return summary
+        except (requests.RequestException, ValueError):
+            return {"success": False, "error": "WordPress REST summary could not be retrieved."}
+
+    @staticmethod
+    def github_repo_status(timeout=(3, 6)):
+        """Read-only GitHub repository and default-branch metadata."""
+        repo = os.getenv("GITHUB_REPO", "").strip()
+        if not repo or "/" not in repo:
+            return {"success": False, "error": "GITHUB_REPO is not configured (expected owner/repo)."}
+        headers = {"Accept": "application/vnd.github+json"}
+        token = os.getenv("GITHUB_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            resp = requests.get(f"https://api.github.com/repos/{repo}", headers=headers, timeout=timeout)
+            if resp.status_code != 200:
+                return {"success": False, "status_code": resp.status_code, "error": "GitHub repository lookup failed."}
+            data = resp.json()
+            default_branch = data.get("default_branch", "main")
+            branch_info = {}
+            br_resp = requests.get(
+                f"https://api.github.com/repos/{repo}/branches/{default_branch}",
+                headers=headers,
+                timeout=timeout,
+            )
+            if br_resp.status_code == 200:
+                br_data = br_resp.json()
+                branch_info = {
+                    "name": default_branch,
+                    "sha": ((br_data.get("commit") or {}).get("sha") or "")[:12],
+                }
+            return {
+                "success": True,
+                "full_name": data.get("full_name", repo),
+                "private": bool(data.get("private", False)),
+                "default_branch": default_branch,
+                "archived": bool(data.get("archived", False)),
+                "branch": branch_info,
+            }
+        except (requests.RequestException, ValueError):
+            return {"success": False, "error": "GitHub repository status could not be retrieved."}
 
     @staticmethod
     def github_create_branch(branch, base="main", *, approved=False, timeout=(3, 8)):
