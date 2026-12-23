@@ -837,6 +837,7 @@ def status():
         "knowledge_base_loaded": active_status["knowledge_base_loaded"],
         "knowledge_base_sections": active_status["knowledge_base_sections"],
         "auth_enabled": auth.enabled,
+        "reporting": __import__("jarvis.server_grounding", fromlist=["reporting_status"]).reporting_status(),
     })
 
 
@@ -1389,6 +1390,13 @@ def _execute_chat(stream=False):
             indent=2,
             default=str,
         )
+        from jarvis import server_grounding as _sg
+        grounding_ctx = None
+        if _sg.is_grounded_request(message, route):
+            grounding_ctx = _sg.prepare_grounding_context(
+                message, route=route, is_owner=(role == "owner")
+            )
+            context = grounding_ctx["prompt_block"] + "\n\n" + context
         if stream:
             is_deep = _is_deep_request(message, route=route, mode=mode)
             def _generate_stream():
@@ -1411,9 +1419,17 @@ def _execute_chat(stream=False):
                             final_event = (kind, payload)
                     if final_event and final_event[0] == "done":
                         out = final_event[1]
+                        final_text = out["text"]
+                        extra_meta = {}
+                        if grounding_ctx:
+                            checked = _sg.verify_grounded_reply(final_text, grounding_ctx)
+                            if checked["warning"]:
+                                yield _sse_event("delta", {"text": checked["warning"]})
+                            final_text = checked["text"]
+                            extra_meta["grounding"] = checked["report"]
                         resp_obj = chat_json_response(
                             message,
-                            out["text"],
+                            final_text,
                             conversation_id=conversation_id,
                             attachments=attachments,
                             _user=user,
@@ -1421,6 +1437,7 @@ def _execute_chat(stream=False):
                             provider=out["provider"],
                             model=out["model"],
                             mode="Hybrid LLM",
+                            **extra_meta,
                         )
                     else:
                         fallback_text = (
@@ -1462,9 +1479,15 @@ def _execute_chat(stream=False):
             memory_store=memory_store,
         )
         if result["provider"] not in ("None", "Error"):
+            final_text = result["text"]
+            extra_meta = {}
+            if grounding_ctx:
+                checked = _sg.verify_grounded_reply(final_text, grounding_ctx)
+                final_text = checked["text"]
+                extra_meta["grounding"] = checked["report"]
             return chat_json_response(
                 message,
-                result["text"],
+                final_text,
                 conversation_id=conversation_id,
                 attachments=attachments,
                 _user=user,
@@ -1472,6 +1495,7 @@ def _execute_chat(stream=False):
                 provider=result["provider"],
                 model=result["model"],
                 mode="Hybrid LLM",
+                **extra_meta,
             )
         # A provider outage should not disable local capabilities.
         local_response += (

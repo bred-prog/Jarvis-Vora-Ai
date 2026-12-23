@@ -271,5 +271,55 @@ class JarvisSmokeTests(unittest.TestCase):
             self.assertEqual(len(list(Path(tmp).glob("*.md"))), 30)
 
 
+    def test_server_grounding_status_and_chat_gate(self):
+        import json, tempfile
+        from pathlib import Path
+        from jarvis import server_grounding as sg
+
+        self.assertTrue(sg.is_grounded_request("Audit simplyvora.com revenue and SEO"))
+        self.assertTrue(sg.is_grounded_request("hello", route="url_diagnosis"))
+        self.assertFalse(sg.is_grounded_request("Write a quick thank-you note", route="general_help"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "2026-12-22.json").write_text(json.dumps({
+                "digest_date_utc": "2026-12-22",
+                "sites": {"simplyvora.com": {
+                    "search_console": {"status": "connected"},
+                    "analytics": {"status": "not_configured"},
+                }},
+            }), encoding="utf-8")
+            st = sg.reporting_status(data_dir=tmp)
+            self.assertTrue(st["read_only"])
+            self.assertEqual(st["last_digest_date_utc"], "2026-12-22")
+            self.assertEqual(st["sites"]["simplyvora.com"]["search_console"]["last_digest_status"], "connected")
+            self.assertEqual(st["sites"]["simplyvora.com"]["sales"]["config_status"], "not_configured")
+
+        guest_ctx = sg.prepare_grounding_context("Audit simplyvora.com traffic", is_owner=False)
+        self.assertEqual(guest_ctx["evidence"]["records"], [])
+        self.assertIn("search_console", guest_ctx["unconfigured_sources"])
+        self.assertIn("ga4", guest_ctx["unconfigured_sources"])
+
+        gsc_ok = lambda site: {"status": "connected", "start_date": "2026-12-20", "end_date": "2026-12-20",
+                               "clicks": 8, "impressions": 140, "ctr": 0.0571, "position": 12.4, "error": None}
+        ga4_ok = lambda site: {"status": "connected", "start_date": "2026-12-20", "end_date": "2026-12-20",
+                               "sessions": 5, "totalUsers": 28, "engagedSessions": 12, "screenPageViews": 70, "error": None}
+        owner_ctx = sg.prepare_grounding_context(
+            "Audit simplyvora.com", is_owner=True, gsc_reader=gsc_ok, ga4_reader=ga4_ok
+        )
+        ok = sg.verify_grounded_reply(
+            "Verified Findings [S1][S2]: 8 clicks, 140 impressions, 5 sessions, 28 users. Sales: NOT VERIFIED.",
+            owner_ctx,
+        )
+        self.assertTrue(ok["report"]["valid"], ok["report"]["issues"])
+        bad = sg.verify_grounded_reply("Estimated $5,000 revenue and 2,000 visits.", owner_ctx)
+        self.assertFalse(bad["report"]["valid"])
+        self.assertIn("NOT VERIFIED", bad["warning"])
+
+        src = Path("jarvis/server.py").read_text(encoding="utf-8")
+        self.assertIn("reporting_status", src)
+        self.assertIn("prepare_grounding_context", src)
+        self.assertIn("verify_grounded_reply", src)
+
+
 if __name__ == "__main__":
     unittest.main()
