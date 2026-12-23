@@ -289,4 +289,18 @@ class IntegrationsRegistry:
             return {"success": False, "error": "The approved GitHub pull request could not be opened."}
 
 
+    @staticmethod
+    def gsc_search_analytics(site, *, dimensions=None, row_limit=1000, lag_days=3):
+        """Read-only Google Search Console Search Analytics query."""
+        from jarvis.google_reporting import gsc_search_analytics
+        return gsc_search_analytics(
+            site, dimensions=dimensions, row_limit=row_limit, lag_days=lag_days
+        )
+
+    @staticmethod
+    def ga4_run_report(site, *, lag_days=1):
+        """Read-only Google Analytics Data API runReport query."""
+        from jarvis.google_reporting import ga4_run_report
+        return ga4_run_report(site, lag_days=lag_days)
+
 integrations = IntegrationsRegistry()

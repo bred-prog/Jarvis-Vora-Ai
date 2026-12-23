@@ -150,5 +150,75 @@ class JarvisSmokeTests(unittest.TestCase):
             self.assertIn("approval", result["error"].lower())
 
 
+    def test_google_reporting_unconfigured_fallbacks(self):
+        import os
+        from jarvis.google_reporting import (
+            gsc_search_analytics, ga4_run_report, GSC_METRICS, GA4_METRICS,
+        )
+        keys = (
+            "GSC_CREDENTIALS_JSON", "GSC_SITE_MAP",
+            "GA4_CREDENTIALS_JSON", "GA4_PROPERTY_MAP",
+        )
+        old = {k: os.environ.pop(k, None) for k in keys}
+        try:
+            for res, metrics in (
+                (gsc_search_analytics("simplyvora.com"), GSC_METRICS),
+                (ga4_run_report("simplyvora.com"), GA4_METRICS),
+            ):
+                self.assertEqual(res["status"], "not_configured")
+                for m in metrics:
+                    self.assertIsNone(res[m])
+                self.assertTrue(res["error"])
+        finally:
+            for k, v in old.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_google_reporting_mapping_and_credential_json_parsing(self):
+        import os
+        from jarvis.google_reporting import (
+            parse_json_env, parse_mapping_env, gsc_search_analytics,
+        )
+        old = {k: os.environ.get(k) for k in ("GSC_SITE_MAP", "GSC_CREDENTIALS_JSON")}
+        try:
+            os.environ["GSC_SITE_MAP"] = '{"simplyvora.com":"sc-domain:simplyvora.com"}'
+            os.environ["GSC_CREDENTIALS_JSON"] = '{"type":"service_account","client_email":"test@example.com"}'
+            self.assertEqual(parse_mapping_env("GSC_SITE_MAP")["simplyvora.com"], "sc-domain:simplyvora.com")
+            self.assertEqual(parse_json_env("GSC_CREDENTIALS_JSON")["type"], "service_account")
+            os.environ["GSC_SITE_MAP"] = "not-json"
+            with self.assertRaises(ValueError):
+                parse_mapping_env("GSC_SITE_MAP")
+            self.assertEqual(gsc_search_analytics("simplyvora.com")["status"], "error")
+            os.environ["GSC_SITE_MAP"] = '["not","an","object"]'
+            with self.assertRaises(ValueError):
+                parse_mapping_env("GSC_SITE_MAP")
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daily_digest_is_read_only_and_sales_unconfigured(self):
+        from jarvis.daily_digest import build_daily_digest, _combined_status
+        gsc = lambda site: {"status": "not_configured", "clicks": None, "impressions": None, "ctr": None, "position": None, "error": "test"}
+        ga4 = lambda site: {"status": "not_configured", "sessions": None, "totalUsers": None, "engagedSessions": None, "screenPageViews": None, "error": "test"}
+        self.assertEqual(_combined_status(["connected", "not_configured"]), "partial")
+        self.assertEqual(_combined_status(["connected", "error"]), "error")
+        d = build_daily_digest(gsc_reader=gsc, ga4_reader=ga4)
+        self.assertIs(d["read_only"], True)
+        self.assertEqual(set(d["sites"]), {"simplyvora.com", "www.dailydrivehq.com"})
+        for s in d["sites"].values():
+            self.assertEqual(s["sales"]["status"], "not_configured")
+            self.assertIsNone(s["sales"]["orders"])
+            self.assertIsNone(s["sales"]["revenue"])
+
+    def test_existing_runtime_write_methods_default_to_approval_required(self):
+        import inspect
+        reg = self.integrations
+        for fn in (reg.blogger_draft_post, reg.github_create_branch, reg.github_open_upgrade_pr):
+            self.assertIs(inspect.signature(fn).parameters["approved"].default, False)
+
+
 if __name__ == "__main__":
     unittest.main()
