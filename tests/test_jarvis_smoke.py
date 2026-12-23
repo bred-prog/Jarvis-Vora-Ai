@@ -1,0 +1,152 @@
+import ast
+import json
+import os
+import sys
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _load_server_helpers():
+    """Extract pure helper functions from jarvis/server.py without importing Flask/requests."""
+    src = (ROOT / "jarvis" / "server.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    targets = {"_is_deep_request", "_apply_reasoning_options", "_build_chat_messages", "_sse_event"}
+    ns = {"os": os, "json": json, "DEEP_KEYWORDS": ("audit", "debug", "reason")}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in targets:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "jarvis/server.py", "exec"), ns)
+    missing = targets - set(ns)
+    if missing:
+        raise AssertionError(f"Missing helpers in jarvis/server.py: {sorted(missing)}")
+    return ns
+
+
+def _load_integrations_registry():
+    """Import IntegrationsRegistry, stubbing requests only if absent in the test env."""
+    if "requests" not in sys.modules:
+        stub = types.ModuleType("requests")
+        stub.RequestException = Exception
+        stub.get = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline test"))
+        stub.post = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline test"))
+        sys.modules["requests"] = stub
+    from jarvis.integrations import IntegrationsRegistry
+    return IntegrationsRegistry()
+
+
+def _load_sitemap_parser():
+    """Extract _strip_ns and _parse_sitemap_xml from jarvis/web_intelligence.py."""
+    src = (ROOT / "jarvis" / "web_intelligence.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    import xml.etree.ElementTree as ET
+    ns = {"ET": ET}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "WebIntelligence":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name in {"_strip_ns", "_parse_sitemap_xml"}:
+                    exec(
+                        compile(ast.Module(body=[item], type_ignores=[]), "jarvis/web_intelligence.py", "exec"),
+                        ns,
+                    )
+    return types.SimpleNamespace(
+        _strip_ns=ns["_strip_ns"],
+        _parse_sitemap_xml=ns["_parse_sitemap_xml"],
+    )
+
+
+class JarvisSmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = _load_server_helpers()
+        cls.sitemap = _load_sitemap_parser()
+        cls.integrations = _load_integrations_registry()
+
+    def test_sse_utf8_framing_preserves_punctuation(self):
+        text = "19 × 23 = 437 — “reset” & non‑breaking"
+        framed = self.srv["_sse_event"]("delta", {"text": text})
+        self.assertTrue(framed.startswith("event: delta\ndata: "))
+        self.assertTrue(framed.endswith("\n\n"))
+        payload = json.loads(framed.split("data: ", 1)[1].strip())
+        self.assertEqual(payload["text"], text)
+
+    def test_groq_reasoning_effort_and_openrouter_isolation(self):
+        old_env = {k: os.environ.get(k) for k in ("JARVIS_GROQ_FAST_EFFORT", "JARVIS_GROQ_DEEP_EFFORT")}
+        try:
+            os.environ.pop("JARVIS_GROQ_FAST_EFFORT", None)
+            os.environ.pop("JARVIS_GROQ_DEEP_EFFORT", None)
+
+            fast = self.srv["_apply_reasoning_options"](
+                {"model": "openai/gpt-oss-20b"}, "Groq", "openai/gpt-oss-20b", False
+            )
+            deep = self.srv["_apply_reasoning_options"](
+                {"model": "openai/gpt-oss-120b"}, "Groq", "openai/gpt-oss-120b", True
+            )
+            or_payload = self.srv["_apply_reasoning_options"](
+                {"model": "nvidia/nemotron-3-ultra-550b-a55b:free"},
+                "OpenRouter",
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                True,
+            )
+
+            self.assertEqual(fast["reasoning_effort"], "low")
+            self.assertIs(fast["include_reasoning"], False)
+            self.assertEqual(deep["reasoning_effort"], "high")
+            self.assertIs(deep["include_reasoning"], False)
+            self.assertNotIn("reasoning_effort", or_payload)
+            self.assertNotIn("include_reasoning", or_payload)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_deep_request_routing(self):
+        is_deep = self.srv["_is_deep_request"]
+        self.assertFalse(is_deep("hi", route="general_help", mode="auto"))
+        self.assertTrue(is_deep("audit site", route="url_diagnosis", mode="auto"))
+        self.assertTrue(is_deep("hi", route="general_help", mode="deep"))
+
+    def test_build_chat_messages_bounds_history(self):
+        history = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(30)]
+        history.append({"role": "system", "content": "ignore"})
+        msgs = self.srv["_build_chat_messages"]("SYS", "latest", history)
+        self.assertEqual(msgs[0], {"role": "system", "content": "SYS"})
+        self.assertEqual(msgs[-1], {"role": "user", "content": "latest"})
+        self.assertEqual(len(msgs), 22)
+
+    def test_sitemap_index_and_urlset_parsing(self):
+        index_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>https://simplyvora.com/post-sitemap.xml</loc></sitemap>
+        </sitemapindex>"""
+        children, urls = self.sitemap._parse_sitemap_xml(index_xml)
+        self.assertEqual(children, ["https://simplyvora.com/post-sitemap.xml"])
+        self.assertEqual(urls, [])
+
+        urlset_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>https://simplyvora.com/shop/</loc></url>
+          <url><loc>https://simplyvora.com/blog/</loc></url>
+        </urlset>"""
+        children2, urls2 = self.sitemap._parse_sitemap_xml(urlset_xml)
+        self.assertEqual(children2, [])
+        self.assertEqual(urls2, ["https://simplyvora.com/shop/", "https://simplyvora.com/blog/"])
+
+    def test_approval_gates_block_unapproved_writes(self):
+        reg = self.integrations
+        draft = reg.blogger_draft_post("Test", "<p>Body</p>", approved=False)
+        branch = reg.github_create_branch("feat/test", approved=False)
+        pr = reg.github_open_upgrade_pr("feat/test", "Title", "Body", approved=False)
+
+        for result in (draft, branch, pr):
+            self.assertFalse(result["success"])
+            self.assertIn("approval", result["error"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
