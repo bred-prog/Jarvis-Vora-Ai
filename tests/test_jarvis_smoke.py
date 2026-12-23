@@ -220,5 +220,56 @@ class JarvisSmokeTests(unittest.TestCase):
             self.assertIs(inspect.signature(fn).parameters["approved"].default, False)
 
 
+    def test_grounding_blocks_simplyvora_fabrications(self):
+        from jarvis.grounding import build_evidence_ledger, validate_grounded_output, grounding_warning
+        ledger = build_evidence_ledger([
+            {"url": "https://simplyvora.com/", "status": 403, "bot_block": True, "error": "blocked"},
+        ])
+        self.assertEqual(ledger["records"], [])
+        self.assertEqual(ledger["gaps"][0]["id"], "G1")
+        self.assertEqual(ledger["gaps"][0]["classification"], "blocked_or_unavailable")
+        bad = "Monthly traffic is 2,000 visits and $5,000 revenue (1.2% conv.) with 18 broken URLs."
+        res = validate_grounded_output(bad, ledger, ["sales", "search_console", "ga4"])
+        self.assertFalse(res["valid"])
+        joined = " ".join(res["issues"])
+        for needle in ("$5,000", "2,000 visits", "1.2%", "18 broken URLs", "NOT VERIFIED"):
+            self.assertIn(needle, joined)
+        self.assertIn("NOT VERIFIED", grounding_warning(res))
+
+    def test_grounding_allows_verified_gsc_when_sales_unconfigured(self):
+        from jarvis.grounding import build_evidence_ledger, validate_grounded_output
+        ledger = build_evidence_ledger([
+            {"url": "https://searchconsole.googleapis.com/x", "status": 200, "excerpts": ["8 clicks, 140 impressions"]},
+        ])
+        self.assertEqual(ledger["records"][0]["id"], "S1")
+        ok_text = "Verified Findings [S1]: 8 clicks and 140 impressions. Sales: NOT VERIFIED."
+        res = validate_grounded_output(ok_text, ledger, ["sales"])
+        self.assertTrue(res["valid"], res["issues"])
+
+    def test_daily_digest_snapshot_diff_and_rotation(self):
+        import tempfile
+        from pathlib import Path
+        from jarvis.daily_digest import build_daily_digest, load_previous_snapshot, save_digest_snapshot
+        gsc = lambda site: {"status": "not_configured", "clicks": None, "impressions": None, "ctr": None, "position": None, "error": "test"}
+        ga4 = lambda site: {"status": "not_configured", "sessions": None, "totalUsers": None, "engagedSessions": None, "screenPageViews": None, "error": "test"}
+        with tempfile.TemporaryDirectory() as tmp:
+            d1 = build_daily_digest(gsc_reader=gsc, ga4_reader=ga4, digest_date_utc="2026-12-20",
+                sitemap_fetcher=lambda s: {"url": f"https://{s}/sitemap.xml", "status": 200, "urls": [f"https://{s}/", f"https://{s}/old/"], "bot_block": False, "error": None})
+            save_digest_snapshot(d1, data_dir=tmp, keep=30)
+            self.assertFalse(d1["sites"]["simplyvora.com"]["crawl_summary"]["baseline_available"])
+            prev = load_previous_snapshot(tmp, before_date="2026-12-21")
+            d2 = build_daily_digest(gsc_reader=gsc, ga4_reader=ga4, digest_date_utc="2026-12-21", previous_snapshot=prev,
+                sitemap_fetcher=lambda s: {"url": f"https://{s}/sitemap.xml", "status": 200, "urls": [f"https://{s}/", f"https://{s}/new/"], "bot_block": False, "error": None})
+            save_digest_snapshot(d2, data_dir=tmp, keep=30)
+            cs = d2["sites"]["simplyvora.com"]["crawl_summary"]
+            self.assertEqual(cs["new_urls"], ["https://simplyvora.com/new/"])
+            self.assertEqual(cs["removed_urls"], ["https://simplyvora.com/old/"])
+            for day in range(1, 36):
+                snap = dict(d1, digest_date_utc=f"2026-01-{day:02d}")
+                save_digest_snapshot(snap, data_dir=tmp, keep=30)
+            self.assertEqual(len(list(Path(tmp).glob("*.json"))), 30)
+            self.assertEqual(len(list(Path(tmp).glob("*.md"))), 30)
+
+
 if __name__ == "__main__":
     unittest.main()
